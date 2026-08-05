@@ -15,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from fastapi.testclient import TestClient
 from lfx.cli.serve_app import FlowMeta, FlowRegistry, create_multi_serve_app
+from lfx.cli.serve_identity import IdentityConfig
 from lfx.components.flow_controls.human_input import HumanInput
 from lfx.components.input_output import ChatInput, ChatOutput
 from lfx.graph import Graph
@@ -108,17 +109,42 @@ def client(durable_db):
         yield test_client
 
 
-def _get_status(client: TestClient, job_id: str) -> dict:
-    resp = client.get("/api/v2/workflows", params={"job_id": job_id}, headers=_HEADERS)
+@pytest.fixture
+def identity_client(durable_db):
+    del durable_db
+    app = create_multi_serve_app(
+        registry=_build_registry(),
+        identity_config=IdentityConfig(mode="header", trusted_header="X-Consumer-Username"),
+    )
+    with TestClient(app) as test_client:
+        yield test_client
+
+
+def _identity_headers(identity: str) -> dict[str, str]:
+    return {**_HEADERS, "X-Consumer-Username": identity}
+
+
+def _get_status(client: TestClient, job_id: str, *, headers: dict[str, str] | None = None) -> dict:
+    resp = client.get(
+        "/api/v2/workflows",
+        params={"job_id": job_id},
+        headers=_HEADERS if headers is None else headers,
+    )
     assert resp.status_code == 200, resp.text
     return resp.json()
 
 
-def _wait_for_status(client: TestClient, job_id: str, wanted: str) -> dict:
+def _wait_for_status(
+    client: TestClient,
+    job_id: str,
+    wanted: str,
+    *,
+    headers: dict[str, str] | None = None,
+) -> dict:
     deadline = time.monotonic() + _WAIT_S
     body = {}
     while time.monotonic() < deadline:
-        body = _get_status(client, job_id)
+        body = _get_status(client, job_id, headers=headers)
         if body["status"] == wanted:
             return body
         assert body["status"] not in {"failed", "cancelled"}, body
@@ -127,11 +153,21 @@ def _wait_for_status(client: TestClient, job_id: str, wanted: str) -> dict:
     raise AssertionError(msg)
 
 
-def _submit(client: TestClient, flow_id: str, input_value: str = "hello") -> str:
+def _submit(
+    client: TestClient,
+    flow_id: str,
+    input_value: str = "hello",
+    *,
+    headers: dict[str, str] | None = None,
+    session_id: str | None = None,
+) -> str:
+    payload = {"flow_id": flow_id, "input_value": input_value, "mode": "background"}
+    if session_id is not None:
+        payload["session_id"] = session_id
     resp = client.post(
         "/api/v2/workflows",
-        json={"flow_id": flow_id, "input_value": input_value, "mode": "background"},
-        headers=_HEADERS,
+        json=payload,
+        headers=_HEADERS if headers is None else headers,
     )
     assert resp.status_code == 200, resp.text
     body = resp.json()
@@ -139,8 +175,11 @@ def _submit(client: TestClient, flow_id: str, input_value: str = "hello") -> str
     return body["job_id"]
 
 
-def _pending_request(client: TestClient, job_id: str) -> dict:
-    resp = client.get(f"/api/v2/workflows/{job_id}/pending", headers=_HEADERS)
+def _pending_request(client: TestClient, job_id: str, *, headers: dict[str, str] | None = None) -> dict:
+    resp = client.get(
+        f"/api/v2/workflows/{job_id}/pending",
+        headers=_HEADERS if headers is None else headers,
+    )
     assert resp.status_code == 200, resp.text
     return resp.json()
 
@@ -166,6 +205,99 @@ def test_background_echo_completes_with_execution_response(client):
     assert body["flow_id"] == _ECHO_FLOW_ID
     assert "hello" in (body["output"]["text"] or "")
     assert body["outputs"]
+
+
+def test_identity_background_echo_returns_public_session_id(identity_client):
+    headers = _identity_headers("alice")
+    public_session_id = "public-thread-42"
+
+    job_id = _submit(
+        identity_client,
+        _ECHO_FLOW_ID,
+        headers=headers,
+        session_id=public_session_id,
+    )
+    body = _wait_for_status(identity_client, job_id, "completed", headers=headers)
+
+    assert body["session_id"] == public_session_id
+    assert not body["session_id"].startswith("lfx-serving-v1:")
+
+
+def test_identity_failed_status_and_events_hide_execution_session(identity_client, durable_db):
+    headers = _identity_headers("alice")
+    public_session_id = "public-error-thread"
+    job_id = _submit(
+        identity_client,
+        _ECHO_FLOW_ID,
+        headers=headers,
+        session_id=public_session_id,
+    )
+    _wait_for_status(identity_client, job_id, "completed", headers=headers)
+
+    with contextlib.closing(sqlite3.connect(durable_db)) as conn, conn:
+        row = conn.execute("SELECT job_metadata FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+        metadata = json.loads(row[0])
+        execution_session_id = metadata["execution_session_id"]
+        error = {"error": f"background failed in {execution_session_id}", "type": "RuntimeError"}
+        conn.execute(
+            "UPDATE jobs SET status = ?, result = NULL, error = ? WHERE job_id = ?",
+            ("failed", json.dumps(error), job_id),
+        )
+        next_seq = conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM job_events WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()[0]
+        conn.execute(
+            "INSERT INTO job_events (job_id, seq, event_type, payload, created_at) VALUES (?, ?, ?, ?, ?)",
+            (
+                job_id,
+                next_seq,
+                "error",
+                json.dumps({"error": f"event failed in {execution_session_id}"}),
+                datetime.now(timezone.utc).isoformat(),
+            ),
+        )
+
+    status_response = identity_client.get(
+        "/api/v2/workflows",
+        params={"job_id": job_id},
+        headers=headers,
+    )
+    events_response = identity_client.get(f"/api/v2/workflows/{job_id}/events", headers=headers)
+
+    assert status_response.status_code == 200
+    assert events_response.status_code == 200
+    for response in (status_response, events_response):
+        assert public_session_id in response.text
+        assert execution_session_id not in response.text
+
+
+def test_identity_pending_request_hides_execution_session(identity_client, durable_db):
+    headers = _identity_headers("alice")
+    public_session_id = "public-pending-thread"
+    job_id = _submit(
+        identity_client,
+        _HITL_FLOW_ID,
+        headers=headers,
+        session_id=public_session_id,
+    )
+    _wait_for_status(identity_client, job_id, "suspended", headers=headers)
+
+    with contextlib.closing(sqlite3.connect(durable_db)) as conn, conn:
+        row = conn.execute("SELECT job_metadata FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+        metadata = json.loads(row[0])
+        execution_session_id = metadata["execution_session_id"]
+        metadata["pending"]["diagnostic"] = f"paused in {execution_session_id}"
+        conn.execute(
+            "UPDATE jobs SET job_metadata = ? WHERE job_id = ?",
+            (json.dumps(metadata), job_id),
+        )
+
+    response = identity_client.get(f"/api/v2/workflows/{job_id}/pending", headers=headers)
+
+    assert response.status_code == 200
+    assert public_session_id in response.text
+    assert execution_session_id not in response.text
 
 
 def test_background_hitl_suspends_and_exposes_pending_request(client):
@@ -195,6 +327,141 @@ def test_resubmit_supersedes_the_stale_suspended_run(client):
     assert pending["request_id"] != stale_request_id
 
 
+def test_identity_off_resubmit_keeps_legacy_flow_wide_supersede(client):
+    stale_job_id = _submit(client, _HITL_FLOW_ID, session_id="thread-a")
+    _wait_for_status(client, stale_job_id, "suspended")
+
+    new_job_id = _submit(client, _HITL_FLOW_ID, session_id="thread-b")
+    _wait_for_status(client, new_job_id, "suspended")
+
+    assert _get_status(client, stale_job_id)["status"] == "cancelled"
+    assert _get_status(client, new_job_id)["status"] == "suspended"
+
+
+def test_explicit_identity_off_metadata_wins_over_reserved_session_prefix():
+    from lfx.cli.serve_durable import _identity_scoped_resume
+
+    assert _identity_scoped_resume({"identity_scoped": False}, "lfx-serving-v1:client-value") is False
+    assert _identity_scoped_resume({}, "lfx-serving-v1:legacy-internal") is True
+
+
+def test_different_identity_cannot_read_or_control_background_job(identity_client):
+    alice_headers = _identity_headers("alice")
+    bob_headers = _identity_headers("bob")
+    job_id = _submit(identity_client, _HITL_FLOW_ID, headers=alice_headers)
+    _wait_for_status(identity_client, job_id, "suspended", headers=alice_headers)
+    pending = _pending_request(identity_client, job_id, headers=alice_headers)
+
+    status_response = identity_client.get(
+        "/api/v2/workflows",
+        params={"job_id": job_id},
+        headers=bob_headers,
+    )
+    stop_response = identity_client.post(
+        "/api/v2/workflows/stop",
+        json={"job_id": job_id},
+        headers=bob_headers,
+    )
+    pending_response = identity_client.get(
+        f"/api/v2/workflows/{job_id}/pending",
+        headers=bob_headers,
+    )
+    events_response = identity_client.get(
+        f"/api/v2/workflows/{job_id}/events",
+        headers=bob_headers,
+    )
+    resume_response = identity_client.post(
+        f"/api/v2/workflows/{job_id}/resume",
+        json={"request_id": pending["request_id"], "decision": {"action_id": "approve"}},
+        headers=bob_headers,
+    )
+
+    for response in (
+        status_response,
+        stop_response,
+        pending_response,
+        events_response,
+        resume_response,
+    ):
+        assert response.status_code == 404, response.text
+        assert response.json()["detail"]["code"] == "JOB_NOT_FOUND"
+
+    assert _get_status(identity_client, job_id, headers=alice_headers)["status"] == "suspended"
+    assert _pending_request(identity_client, job_id, headers=alice_headers)["request_id"] == pending["request_id"]
+
+
+def test_legacy_raw_identity_job_remains_resumable_after_upgrade(identity_client, durable_db):
+    """Rows written before identity projection remain owned by the same gateway identity."""
+    alice_headers = _identity_headers("alice")
+    job_id = _submit(identity_client, _HITL_FLOW_ID, headers=alice_headers)
+    _wait_for_status(identity_client, job_id, "suspended", headers=alice_headers)
+    pending = _pending_request(identity_client, job_id, headers=alice_headers)
+
+    with contextlib.closing(sqlite3.connect(durable_db)) as conn, conn:
+        row = conn.execute("SELECT job_metadata FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+        metadata = json.loads(row[0])
+        metadata.pop("identity_scoped")
+        conn.execute(
+            "UPDATE jobs SET user_id = ?, job_metadata = ? WHERE job_id = ?",
+            ("alice", json.dumps(metadata), job_id),
+        )
+
+    assert _get_status(identity_client, job_id, headers=alice_headers)["status"] == "suspended"
+    bob_status = identity_client.get(
+        "/api/v2/workflows",
+        params={"job_id": job_id},
+        headers=_identity_headers("bob"),
+    )
+    assert bob_status.status_code == 404
+
+    response = identity_client.post(
+        f"/api/v2/workflows/{job_id}/resume",
+        json={"request_id": pending["request_id"], "decision": {"action_id": "approve", "values": {}}},
+        headers=alice_headers,
+    )
+    assert response.status_code == 200, response.text
+    body = _wait_for_status(identity_client, job_id, "completed", headers=alice_headers)
+    assert "co_approve" in body["outputs"]
+    assert "co_reject" not in body["outputs"]
+
+
+def test_resubmit_does_not_supersede_another_identity_pause(identity_client):
+    alice_headers = _identity_headers("alice")
+    bob_headers = _identity_headers("bob")
+    alice_job_id = _submit(identity_client, _HITL_FLOW_ID, headers=alice_headers)
+    _wait_for_status(identity_client, alice_job_id, "suspended", headers=alice_headers)
+
+    bob_job_id = _submit(identity_client, _HITL_FLOW_ID, headers=bob_headers)
+    _wait_for_status(identity_client, bob_job_id, "suspended", headers=bob_headers)
+
+    assert _get_status(identity_client, alice_job_id, headers=alice_headers)["status"] == "suspended"
+    assert _get_status(identity_client, bob_job_id, headers=bob_headers)["status"] == "suspended"
+    assert _pending_request(identity_client, alice_job_id, headers=alice_headers)["request_id"]
+    assert _pending_request(identity_client, bob_job_id, headers=bob_headers)["request_id"]
+
+
+def test_resubmit_does_not_supersede_same_identity_parallel_session(identity_client):
+    headers = _identity_headers("alice")
+    first_job_id = _submit(
+        identity_client,
+        _HITL_FLOW_ID,
+        headers=headers,
+        session_id="thread-a",
+    )
+    _wait_for_status(identity_client, first_job_id, "suspended", headers=headers)
+
+    second_job_id = _submit(
+        identity_client,
+        _HITL_FLOW_ID,
+        headers=headers,
+        session_id="thread-b",
+    )
+    _wait_for_status(identity_client, second_job_id, "suspended", headers=headers)
+
+    assert _get_status(identity_client, first_job_id, headers=headers)["status"] == "suspended"
+    assert _get_status(identity_client, second_job_id, headers=headers)["status"] == "suspended"
+
+
 def test_supersede_does_not_clobber_a_run_claimed_for_resume(tmp_path):
     """A resume that wins the flip between supersede's select and cancel keeps its run.
 
@@ -211,21 +478,24 @@ def test_supersede_does_not_clobber_a_run_claimed_for_resume(tmp_path):
         job_id = "job-race-1"
         await host.jobs.create_job(job_id=job_id, flow_id=_HITL_FLOW_ID, user_id="")
         await host.jobs.update_status(job_id, DurableJobStatus.SUSPENDED)
-        await host.jobs.update_metadata(job_id, {"pending": {"request_id": "req-1"}})
+        await host.jobs.update_metadata(
+            job_id,
+            {"pending": {"request_id": "req-1"}, "public_session_id": "thread-race"},
+        )
 
         # Deterministically lose the race: the resume claims the job AFTER
         # supersede's select returns it but BEFORE the cancel step runs.
         original_select = host.jobs.suspended_job_ids_for_flow
 
-        async def select_then_lose_to_resume(flow_id_arg):
-            ids = await original_select(flow_id_arg)
+        async def select_then_lose_to_resume(flow_id_arg, user_id_arg, session_id_arg):
+            ids = await original_select(flow_id_arg, user_id_arg, session_id_arg)
             assert ids == [job_id]
             assert await host.jobs.claim_suspended_for_resume(job_id) is True
             return ids
 
         host.jobs.suspended_job_ids_for_flow = select_then_lose_to_resume
 
-        await host._supersede_suspended(_HITL_FLOW_ID)
+        await host._supersede_suspended(_HITL_FLOW_ID, "", "thread-race")
 
         job = await host.jobs.get_job(job_id)
         assert job.status == DurableJobStatus.IN_PROGRESS
@@ -466,3 +736,24 @@ def test_background_requires_api_key(client):
         json={"flow_id": _ECHO_FLOW_ID, "input_value": "x", "mode": "background"},
     )
     assert resp.status_code == 401
+
+
+def test_background_rejects_anonymous_identity(durable_db):
+    del durable_db
+    app = create_multi_serve_app(
+        registry=_build_registry(),
+        identity_config=IdentityConfig(
+            mode="header",
+            trusted_header="X-Consumer-Username",
+            required=False,
+        ),
+    )
+    with TestClient(app) as anonymous_client:
+        response = anonymous_client.post(
+            "/api/v2/workflows",
+            json={"flow_id": _ECHO_FLOW_ID, "input_value": "hello", "mode": "background"},
+            headers=_HEADERS,
+        )
+
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"]["code"] == "IDENTITY_REQUIRED_FOR_BACKGROUND"

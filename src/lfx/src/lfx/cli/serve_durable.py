@@ -17,12 +17,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from fastapi import HTTPException, Request, status
 from starlette.responses import StreamingResponse
 
+from lfx.cli.serve_identity import ServingIdentityContext
 from lfx.cli.serve_workflow import ServeWorkflowHost
 from lfx.graph.checkpoint.resume import _unbuild_needed_dropped_producers
 from lfx.graph.checkpoint.store import set_default_checkpoint_store
@@ -57,6 +59,7 @@ from lfx.workflow.converters import (
     workflow_response_from_output_events,
 )
 from lfx.workflow.router import _format_sse, create_workflow_router
+from lfx.workflow.session_visibility import publicize_session_ids
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -64,7 +67,7 @@ if TYPE_CHECKING:
 
     from fastapi import APIRouter
 
-    from lfx.services.durable.models import DurableEvent
+    from lfx.services.durable.models import DurableEvent, DurableJob
     from lfx.workflow.converters import ParsedWorkflowRun
     from lfx.workflow.host import ResolvedFlow
 
@@ -85,9 +88,21 @@ def _parse_last_event_id(raw: str | None) -> int:
         return 0
 
 
-def _sse_for(event: DurableEvent) -> bytes:
+def _sse_for(
+    event: DurableEvent,
+    *,
+    execution_session_id: str | None = None,
+    public_session_id: str | None = None,
+) -> bytes:
     """Frame one durable event as an SSE message keyed by its seq (for Last-Event-ID)."""
-    return _format_sse(json.dumps({"event": event.event_type, "data": event.payload, "seq": event.seq}), event.seq)
+    payload: dict[str, Any] = {"event": event.event_type, "data": event.payload, "seq": event.seq}
+    if execution_session_id and public_session_id:
+        payload = publicize_session_ids(
+            payload,
+            execution_session_id=execution_session_id,
+            public_session_id=public_session_id,
+        )
+    return _format_sse(json.dumps(payload), event.seq)
 
 
 def _job_not_found(job_id: str) -> HTTPException:
@@ -107,6 +122,13 @@ def _not_resumable(job_id: str) -> HTTPException:
             "job_id": job_id,
         },
     )
+
+
+def _identity_scoped_resume(job_metadata: dict[str, Any], session_id: str | None) -> bool:
+    """Honor explicit job metadata; use the prefix only for pre-metadata jobs."""
+    if "identity_scoped" in job_metadata:
+        return bool(job_metadata["identity_scoped"])
+    return bool(session_id and session_id.startswith("lfx-serving-v1:"))
 
 
 class DurableServeWorkflowHost(ServeWorkflowHost):
@@ -131,24 +153,53 @@ class DurableServeWorkflowHost(ServeWorkflowHost):
         *,
         stream_protocol: str,  # noqa: ARG002
     ) -> WorkflowJobResponse:
-        await self._supersede_suspended(flow.flow_id)
+        if isinstance(caller, ServingIdentityContext) and caller.enabled and caller.end_user_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail={
+                    "error": "Background mode requires an identified caller",
+                    "code": "IDENTITY_REQUIRED_FOR_BACKGROUND",
+                },
+            )
+        execution, public_session_id = self._prepare_execution(parsed, flow, caller)
+        if public_session_id is None:
+            public_session_id = parsed.session_id or uuid4().hex
+            execution = replace(execution, session_id=public_session_id)
+        user_id = self._run_user_id(caller) or ""
+        identity_scoped = isinstance(caller, ServingIdentityContext) and caller.enabled
+        await self._supersede_suspended(
+            flow.flow_id,
+            user_id,
+            public_session_id if identity_scoped else None,
+        )
         job_id = str(uuid4())
-        await self.jobs.create_job(job_id=job_id, flow_id=flow.flow_id, user_id=self._run_user_id(caller) or "")
-        self._spawn(job_id, self._run_job(job_id, flow.graph, parsed, caller))
+        await self.jobs.create_job(
+            job_id=job_id,
+            flow_id=flow.flow_id,
+            user_id=user_id,
+            job_metadata={
+                "public_session_id": public_session_id,
+                "execution_session_id": execution.session_id,
+                "identity_scoped": identity_scoped,
+            },
+        )
+        self._spawn(job_id, self._run_job(job_id, flow.graph, execution, caller))
         return create_job_response(job_id, flow.flow_id)
 
-    async def _supersede_suspended(self, flow_id: str) -> None:
+    async def _supersede_suspended(self, flow_id: str, user_id: str, session_id: str | None = None) -> None:
         """Cancel this flow's stale suspended runs so a rerun replaces the pause.
 
-        A suspended run holds a pause nobody will answer once the flow is rerun;
-        left alive it piles up in every pending surface. serve has a single API-key
-        identity, so the scope is the flow (the langflow backend scopes by user too).
+        A suspended run holds a pause nobody will answer once the same caller and
+        flow are rerun; left alive it piles up in every pending surface. Scope by
+        flow and projected end-user identity. When identity forwarding is enabled,
+        also scope by public session so one of a user's parallel conversations
+        cannot cancel another. Identity-off retains the legacy flow-wide behavior.
 
         The conditional claim keeps supersede-vs-resume safe: a resume that flipped
         the row IN_PROGRESS between the select and this loop keeps its run, and no
         STOP signal is written that its continuation could later consume.
         """
-        for stale_job_id in await self.jobs.suspended_job_ids_for_flow(flow_id):
+        for stale_job_id in await self.jobs.suspended_job_ids_for_flow(flow_id, user_id, session_id):
             if not await self.jobs.claim_suspended_for_cancel(stale_job_id):
                 continue
             await self.jobs.write_signal(stale_job_id, SignalType.STOP)
@@ -160,28 +211,46 @@ class DurableServeWorkflowHost(ServeWorkflowHost):
     async def get_job_status(
         self,
         job_id: str,
-        caller: Any,  # noqa: ARG002
+        caller: Any,
         session: Any,  # noqa: ARG002
     ) -> WorkflowExecutionResponse | WorkflowJobResponse:
-        job = await self.jobs.get_job(job_id)
-        if job is None:
-            raise _job_not_found(job_id)
+        job = await self._get_owned_job(job_id, caller)
+        metadata = job.job_metadata or {}
+        public_session_id = metadata.get("public_session_id")
+        execution_session_id = metadata.get("execution_session_id")
         if job.status == DurableJobStatus.COMPLETED and job.result:
-            return workflow_response_from_output_events(
+            response = workflow_response_from_output_events(
                 job.result.get("output_events", []), flow_id=job.flow_id, job_id=job_id
             )
+            response.session_id = public_session_id
+            if metadata.get("identity_scoped") and public_session_id and execution_session_id:
+                response = type(response).model_validate(
+                    publicize_session_ids(
+                        response.model_dump(),
+                        execution_session_id=execution_session_id,
+                        public_session_id=public_session_id,
+                    )
+                )
+            return response
         errors = [ErrorDetail(error=job.error.get("error", "unknown error"))] if job.error else []
-        return WorkflowJobResponse(
+        response = WorkflowJobResponse(
             job_id=job_id,
             flow_id=job.flow_id,
             status=JobStatus(job.status.value),
             errors=errors,
         )
+        if metadata.get("identity_scoped") and public_session_id and execution_session_id:
+            response = type(response).model_validate(
+                publicize_session_ids(
+                    response.model_dump(),
+                    execution_session_id=execution_session_id,
+                    public_session_id=public_session_id,
+                )
+            )
+        return response
 
-    async def stop_job(self, job_id: str, caller: Any) -> WorkflowStopResponse:  # noqa: ARG002
-        job = await self.jobs.get_job(job_id)
-        if job is None:
-            raise _job_not_found(job_id)
+    async def stop_job(self, job_id: str, caller: Any) -> WorkflowStopResponse:
+        job = await self._get_owned_job(job_id, caller)
         await self.jobs.write_signal(job_id, SignalType.STOP)
         task = self._tasks.get(job_id)
         if task is not None and not task.done():
@@ -190,39 +259,84 @@ class DurableServeWorkflowHost(ServeWorkflowHost):
             await self.jobs.update_status(job_id, DurableJobStatus.CANCELLED)
         return WorkflowStopResponse(job_id=job_id, message="Stop signal recorded; job cancelled.")
 
-    async def pending_request(self, job_id: str) -> dict[str, Any]:
+    async def _get_owned_job(self, job_id: str, caller: Any) -> DurableJob:
+        """Fetch a durable job without exposing another serving identity's job."""
+        if isinstance(caller, ServingIdentityContext) and caller.enabled and caller.end_user_id is None:
+            raise _job_not_found(job_id)
         job = await self.jobs.get_job(job_id)
         if job is None:
             raise _job_not_found(job_id)
-        pending = (job.job_metadata or {}).get("pending")
+        expected_user_id = self._run_user_id(caller) or ""
+        metadata = job.job_metadata or {}
+        legacy_identity_owner = (
+            isinstance(caller, ServingIdentityContext)
+            and caller.enabled
+            and caller.end_user_id is not None
+            and "identity_scoped" not in metadata
+            and job.user_id == caller.end_user_id
+        )
+        if job.user_id != expected_user_id and not legacy_identity_owner:
+            raise _job_not_found(job_id)
+        return job
+
+    async def pending_request(self, job_id: str, caller: Any) -> dict[str, Any]:
+        job = await self._get_owned_job(job_id, caller)
+        metadata = job.job_metadata or {}
+        pending = metadata.get("pending")
         if job.status != DurableJobStatus.SUSPENDED or not pending:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={"error": "No pending human input", "code": "NO_PENDING_REQUEST", "job_id": job_id},
             )
+        execution_session_id = metadata.get("execution_session_id")
+        public_session_id = metadata.get("public_session_id")
+        if metadata.get("identity_scoped") and execution_session_id and public_session_id:
+            pending = publicize_session_ids(
+                pending,
+                execution_session_id=execution_session_id,
+                public_session_id=public_session_id,
+            )
         return pending
 
-    async def stream_events(self, job_id: str, *, last_event_id: str | None) -> StreamingResponse:
+    async def stream_events(self, job_id: str, *, last_event_id: str | None, caller: Any) -> StreamingResponse:
         """Replay the durable event log as SSE, tailing until the run ends or suspends.
 
         Backs the advertised ``links.events`` URL: events are read from the job's
         ``job_events`` log after ``Last-Event-ID`` and streamed with the seq as the
         SSE id, so a reconnect resumes exactly where it left off.
         """
-        if await self.jobs.get_job(job_id) is None:
-            raise _job_not_found(job_id)
+        job = await self._get_owned_job(job_id, caller)
+        metadata = job.job_metadata or {}
+        execution_session_id = metadata.get("execution_session_id") if metadata.get("identity_scoped") else None
+        public_session_id = metadata.get("public_session_id") if metadata.get("identity_scoped") else None
         return StreamingResponse(
-            self._event_frames(job_id, after_seq=_parse_last_event_id(last_event_id)),
+            self._event_frames(
+                job_id,
+                after_seq=_parse_last_event_id(last_event_id),
+                execution_session_id=execution_session_id,
+                public_session_id=public_session_id,
+            ),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
-    async def _event_frames(self, job_id: str, *, after_seq: int) -> AsyncIterator[bytes]:
+    async def _event_frames(
+        self,
+        job_id: str,
+        *,
+        after_seq: int,
+        execution_session_id: str | None = None,
+        public_session_id: str | None = None,
+    ) -> AsyncIterator[bytes]:
         seq = after_seq
         while True:
             events = await self.jobs.read_events(job_id, after_seq=seq)
             for event in events:
-                yield _sse_for(event)
+                yield _sse_for(
+                    event,
+                    execution_session_id=execution_session_id,
+                    public_session_id=public_session_id,
+                )
             if events:
                 seq = events[-1].seq
             job = await self.jobs.get_job(job_id)
@@ -230,14 +344,16 @@ class DurableServeWorkflowHost(ServeWorkflowHost):
                 # Status flips only after its terminal/pause event is appended, so a
                 # final drain catches an event written between the read above and now.
                 for event in await self.jobs.read_events(job_id, after_seq=seq):
-                    yield _sse_for(event)
+                    yield _sse_for(
+                        event,
+                        execution_session_id=execution_session_id,
+                        public_session_id=public_session_id,
+                    )
                 return
             await asyncio.sleep(_EVENT_POLL_INTERVAL_S)
 
-    async def resume_job(self, job_id: str, request: WorkflowResumeRequest) -> WorkflowResumeResponse:
-        job = await self.jobs.get_job(job_id)
-        if job is None:
-            raise _job_not_found(job_id)
+    async def resume_job(self, job_id: str, request: WorkflowResumeRequest, caller: Any) -> WorkflowResumeResponse:
+        job = await self._get_owned_job(job_id, caller)
         pending = (job.job_metadata or {}).get("pending") or {}
         if pending.get("request_id") != request.request_id:
             raise _not_resumable(job_id)
@@ -263,8 +379,14 @@ class DurableServeWorkflowHost(ServeWorkflowHost):
 
         graph = Graph.resume_from_checkpoint(checkpoint, checkpoint_store=self.checkpoints)
         self._attach_stores(job_id, graph)
+        metadata = job.job_metadata or {}
+        identity_scoped = _identity_scoped_resume(metadata, graph.session_id)
         apply_run_defaults(
-            graph, session_id=graph.session_id, user_id=job.user_id or None, overwrite_user_id=bool(job.user_id)
+            graph,
+            session_id=graph.session_id,
+            user_id=job.user_id or None,
+            overwrite_user_id=bool(job.user_id),
+            overwrite_session_id=identity_scoped,
         )
         requested_action = (request.decision or {}).get("action_id")
         decision = reroute_decision_on_timeout(pending, request.decision or {})
@@ -364,18 +486,22 @@ class DurableServeWorkflowHost(ServeWorkflowHost):
 def _register_resume_routes(router: APIRouter, host: DurableServeWorkflowHost) -> None:
     @router.post("/{job_id}/resume", summary="Resume Workflow (v2 human-in-the-loop)")
     async def resume_workflow(job_id: str, request: WorkflowResumeRequest, http_request: Request):
-        await host.resolve_caller(http_request)
-        return await host.resume_job(job_id, request)
+        caller = await host.resolve_caller(http_request)
+        return await host.resume_job(job_id, request, caller)
 
     @router.get("/{job_id}/pending", summary="Pending human-input request (v2 background)")
     async def pending_request(job_id: str, http_request: Request):
-        await host.resolve_caller(http_request)
-        return await host.pending_request(job_id)
+        caller = await host.resolve_caller(http_request)
+        return await host.pending_request(job_id, caller)
 
     @router.get("/{job_id}/events", response_model=None, summary="Re-attach to a background run (v2 SSE)")
     async def stream_events(job_id: str, http_request: Request):
-        await host.resolve_caller(http_request)
-        return await host.stream_events(job_id, last_event_id=http_request.headers.get("Last-Event-ID"))
+        caller = await host.resolve_caller(http_request)
+        return await host.stream_events(
+            job_id,
+            last_event_id=http_request.headers.get("Last-Event-ID"),
+            caller=caller,
+        )
 
 
 def create_durable_workflow_router(registry, verify_api_key, *, db_path: Path) -> APIRouter:

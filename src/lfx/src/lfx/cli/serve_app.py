@@ -41,7 +41,12 @@ from lfx.cli.common import (
     get_api_key,
 )
 from lfx.cli.runtime_variables import apply_global_vars_to_graph
-from lfx.cli.serve_identity import IdentityConfig, build_identity_verifier
+from lfx.cli.serve_identity import (
+    IdentityConfig,
+    ServingIdentityContext,
+    build_identity_verifier,
+    resolve_serving_identity,
+)
 from lfx.cli.serve_workflow import ServeWorkflowHost
 from lfx.load import load_flow_from_json
 from lfx.log.logger import logger
@@ -53,6 +58,7 @@ from lfx.observability import (
 )
 from lfx.utils.flow_validation import validate_flow_for_current_settings
 from lfx.workflow.router import create_workflow_router
+from lfx.workflow.session_visibility import publicize_event_bytes, publicize_session_ids
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -92,7 +98,14 @@ api_key_header = APIKeyHeader(name=API_KEY_NAME, scheme_name="API key header", a
 _EXECUTE_GUARD = asyncio.Semaphore(1)
 
 
-async def guarded_execute(graph_copy, input_value, session_id=None, user_id=None):
+async def guarded_execute(
+    graph_copy,
+    input_value,
+    session_id=None,
+    user_id=None,
+    *,
+    overwrite_session_id: bool = False,
+):
     """Run ``execute_graph_with_capture`` under the per-worker single-in-flight guard.
 
     Serializes the env-sensitive execution section so two concurrent requests in
@@ -108,7 +121,10 @@ async def guarded_execute(graph_copy, input_value, session_id=None, user_id=None
         reset_environ = os.environ.get(_SERVE_RESET_ENVIRON_ENV) == "1"
         env_snapshot = dict(os.environ) if reset_environ else None
         try:
-            return await execute_graph_with_capture(graph_copy, input_value, session_id=session_id, user_id=user_id)
+            execute_kwargs: dict[str, Any] = {"overwrite_session_id": True} if overwrite_session_id else {}
+            return await execute_graph_with_capture(
+                graph_copy, input_value, session_id=session_id, user_id=user_id, **execute_kwargs
+            )
         finally:
             if env_snapshot is not None and os.environ != env_snapshot:
                 # Restore by diff — never os.environ.clear(). clear() empties the mapping key
@@ -545,7 +561,13 @@ class UploadFlowResponse(BaseModel):
 # -----------------------------------------------------------------------------
 
 
-async def consume_and_yield(queue: asyncio.Queue, client_consumed_queue: asyncio.Queue) -> AsyncGenerator:
+async def consume_and_yield(
+    queue: asyncio.Queue,
+    client_consumed_queue: asyncio.Queue,
+    *,
+    execution_session_id: str | None = None,
+    public_session_id: str | None = None,
+) -> AsyncGenerator:
     """Consumes events from a queue and yields them to the client while tracking timing metrics.
 
     This coroutine continuously pulls events from the input queue and yields them to the client.
@@ -555,6 +577,8 @@ async def consume_and_yield(queue: asyncio.Queue, client_consumed_queue: asyncio
     Args:
         queue (asyncio.Queue): The queue containing events to be consumed and yielded
         client_consumed_queue (asyncio.Queue): A queue for tracking when the client has consumed events
+        execution_session_id: Private serving session to remove from wire events.
+        public_session_id: Client session used to replace the private value.
 
     Yields:
         The value from each event in the queue
@@ -569,6 +593,12 @@ async def consume_and_yield(queue: asyncio.Queue, client_consumed_queue: asyncio
         event_id, value, put_time = await queue.get()
         if value is None:
             break
+        if execution_session_id and public_session_id and isinstance(value, bytes):
+            value = publicize_event_bytes(
+                value,
+                execution_session_id=execution_session_id,
+                public_session_id=public_session_id,
+            )
         get_time = time.time()
         yield value
         get_time_yield = time.time()
@@ -587,6 +617,8 @@ async def run_flow_generator_for_serve(
     event_manager,
     client_consumed_queue: asyncio.Queue,
     user_id: str | None = None,
+    *,
+    overwrite_session_id: bool = False,
 ) -> None:
     """Executes a flow asynchronously and manages event streaming to the client.
 
@@ -603,6 +635,8 @@ async def run_flow_generator_for_serve(
             the graph's ``user_id``. ``None`` means no verified identity — the
             graph's existing ``user_id`` is used, or a UUID auto-generated if it
             has none.
+        overwrite_session_id: Replace any Memory/MessageHistory session pinned in
+            the flow with ``input_request.session_id``.
 
     Events Generated:
         - "add_message": Sent when new messages are added during flow execution
@@ -622,8 +656,13 @@ async def run_flow_generator_for_serve(
         # to integrate with the full LFX streaming pipeline from endpoints.py
         # Routed through the single-in-flight guard so a streaming run can never
         # overlap another run/stream in the same worker (see _EXECUTE_GUARD).
+        execute_kwargs: dict[str, Any] = {"overwrite_session_id": True} if overwrite_session_id else {}
         results, logs = await guarded_execute(
-            graph, input_request.input_value, session_id=input_request.session_id, user_id=user_id
+            graph,
+            input_request.input_value,
+            session_id=input_request.session_id,
+            user_id=user_id,
+            **execute_kwargs,
         )
         result_data = extract_result_data(results, logs)
 
@@ -742,19 +781,21 @@ def create_multi_serve_app(
         elif identity_config.mode == "header":
             warning = (
                 f"lfx serve identity mode=header: trusting the plain {identity_config.trusted_header!r} header "
-                "as caller identity. This is only safe when network policy guarantees the gateway is the sole "
-                "caller — header trust rests entirely on topology, which fails open on non-enforcing CNIs."
+                "as caller identity. This is only safe when the gateway validates upstream credentials, strips "
+                "or replaces every client-supplied copy of that header, and network policy makes the gateway the "
+                "serving pod's sole caller. Header trust rests entirely on those external controls."
             )
             logger.warning(warning)
             _startup_console.print(f"[bold yellow]WARNING:[/bold yellow] {warning}")
 
-    def resolve_identity(request: Request, _api_key: str = Depends(verify_api_key)) -> str | None:
+    def resolve_identity(request: Request, _api_key: str = Depends(verify_api_key)) -> ServingIdentityContext:
         """Resolve the verified caller identity for an authenticated request.
 
         Sub-depends on ``verify_api_key`` so identity processing only ever runs
         on requests that already cleared the serve-key floor — identity annotates
         authenticated requests, it never weakens or replaces the serve key.
-        Returns ``None`` in ``off`` mode (no per-user attribution).
+        Returns an explicit disabled or anonymous context so those cases cannot
+        be conflated when deriving the internal memory namespace.
 
         Deliberately a sync ``def``: FastAPI runs sync dependencies in a worker
         thread, so a rare blocking JWKS fetch (on key rotation or an issuer blip)
@@ -763,10 +804,7 @@ def create_multi_serve_app(
         The verifier is read from ``app.state`` at request time so it can be
         swapped (e.g. by tests) after app construction.
         """
-        verifier = request.app.state.identity_verifier
-        if verifier is None:
-            return None
-        return verifier.authenticate(request.headers)
+        return resolve_serving_identity(request.app.state.identity_verifier, request.headers)
 
     # ------------------------------------------------------------------
     # Global endpoints
@@ -899,7 +937,7 @@ def create_multi_serve_app(
         # closure-local resolver — ``from __future__ import annotations`` stringizes
         # annotations, and a closure-local name can't be resolved from module globals.
         # (Hence the FAST002 suppression: the Annotated form ruff wants would break this.)
-        user_id: str | None = Depends(resolve_identity),  # noqa: FAST002
+        identity: ServingIdentityContext = Depends(resolve_identity),  # noqa: FAST002
     ) -> RunResponse:
         """Execute the flow synchronously and return its completed result.
 
@@ -909,51 +947,86 @@ def create_multi_serve_app(
         that need incremental output should use ``POST /flows/{flow_id}/stream``.
         """
         graph, _ = _get_flow_or_404(flow_id)
+        execution_session_id: str | None = None
+        public_session_id: str | None = None
+
+        def public_response(response: RunResponse) -> RunResponse:
+            if identity.enabled and execution_session_id and public_session_id:
+                return RunResponse.model_validate(
+                    publicize_session_ids(
+                        response.model_dump(),
+                        execution_session_id=execution_session_id,
+                        public_session_id=public_session_id,
+                    )
+                )
+            return response
+
         try:
             validate_flow_for_current_settings(graph)
             graph_copy = deepcopy(graph)
             # deepcopy() drops graph.context; re-apply the registry's env policy.
             registry.stamp(graph_copy)
             apply_global_vars_to_graph(graph_copy, request.global_vars)
+            execution_session_id = identity.execution_session_id(request.session_id, flow_id)
+            public_session_id = identity.public_session_id(request.session_id, flow_id)
+            execute_kwargs: dict[str, Any] = {"overwrite_session_id": True} if identity.enabled else {}
             results, logs = await guarded_execute(
-                graph_copy, request.input_value, session_id=request.session_id, user_id=user_id
+                graph_copy,
+                request.input_value,
+                session_id=execution_session_id,
+                user_id=identity.execution_user_id,
+                **execute_kwargs,
             )
             result_data = extract_result_data(results, logs)
+            if identity.enabled and execution_session_id and public_session_id:
+                result_data = publicize_session_ids(
+                    result_data,
+                    execution_session_id=execution_session_id,
+                    public_session_id=public_session_id,
+                )
 
             if not result_data.get("success", True):
                 error_message = result_data.get("result", result_data.get("text", "No response generated"))
-                return JSONResponse(
-                    status_code=500,
-                    content=RunResponse(
+                response = public_response(
+                    RunResponse(
                         result=error_message,
                         success=False,
                         logs=logs
                         or f"Flow execution completed but no valid result was produced.\nResult data: {result_data}",
                         type="error",
                         component=result_data.get("component", ""),
-                    ).model_dump(),
+                    )
                 )
-            return RunResponse(
-                result=result_data.get("result", result_data.get("text", "")),
-                success=result_data.get("success", True),
-                logs=logs,
-                type=result_data.get("type", "message"),
-                component=result_data.get("component", ""),
+                return JSONResponse(
+                    status_code=500,
+                    content=response.model_dump(),
+                )
+            return public_response(
+                RunResponse(
+                    result=result_data.get("result", result_data.get("text", "")),
+                    success=result_data.get("success", True),
+                    logs=logs,
+                    type=result_data.get("type", "message"),
+                    component=result_data.get("component", ""),
+                )
             )
         except Exception as exc:  # noqa: BLE001
             error_traceback = traceback.format_exc()
             error_message = f"Flow execution failed: {exc!s}"
             logger.error(f"Error running flow {flow_id}: {exc}")
             logger.debug(f"Full traceback for flow {flow_id}:\n{error_traceback}")
-            return JSONResponse(
-                status_code=500,
-                content=RunResponse(
+            response = public_response(
+                RunResponse(
                     result=error_message,
                     success=False,
                     logs=f"ERROR: {error_message}\n\nFull traceback:\n{error_traceback}",
                     type="error",
                     component="",
-                ).model_dump(),
+                )
+            )
+            return JSONResponse(
+                status_code=500,
+                content=response.model_dump(),
             )
 
     @app.post(
@@ -966,9 +1039,11 @@ def create_multi_serve_app(
     async def stream_flow(
         flow_id: str,
         request: StreamRequest,
-        user_id: str | None = Depends(resolve_identity),  # noqa: FAST002 - see run_flow note on Depends-in-default
+        identity: ServingIdentityContext = Depends(resolve_identity),  # noqa: FAST002 - see run_flow note on Depends-in-default
     ) -> StreamingResponse:
         graph, _ = _get_flow_or_404(flow_id)
+        public_session_id: str | None = None
+        execution_session_id: str | None = None
         try:
             validate_flow_for_current_settings(graph)
             from lfx.events.event_manager import create_stream_tokens_event_manager
@@ -981,14 +1056,19 @@ def create_multi_serve_app(
             # deepcopy() drops graph.context; re-apply the registry's env policy.
             registry.stamp(graph_copy)
             apply_global_vars_to_graph(graph_copy, request.global_vars)
+            public_session_id = identity.public_session_id(request.session_id, flow_id)
+            execution_session_id = identity.execution_session_id(request.session_id, flow_id)
+            execution_request = request.model_copy(update={"session_id": execution_session_id})
+            stream_kwargs: dict[str, Any] = {"overwrite_session_id": True} if identity.enabled else {}
             main_task = asyncio.create_task(
                 run_flow_generator_for_serve(
                     graph=graph_copy,
-                    input_request=request,
+                    input_request=execution_request,
                     flow_id=flow_id,
                     event_manager=event_manager,
                     client_consumed_queue=asyncio_queue_client_consumed,
-                    user_id=user_id,
+                    user_id=identity.execution_user_id,
+                    **stream_kwargs,
                 )
             )
 
@@ -996,14 +1076,29 @@ def create_multi_serve_app(
                 logger.debug(f"Client disconnected from flow {flow_id}, closing tasks")
                 main_task.cancel()
 
+            consumer_kwargs: dict[str, Any] = (
+                {
+                    "execution_session_id": execution_session_id,
+                    "public_session_id": public_session_id,
+                }
+                if identity.enabled
+                else {}
+            )
             return StreamingResponse(
-                consume_and_yield(asyncio_queue, asyncio_queue_client_consumed),
+                consume_and_yield(asyncio_queue, asyncio_queue_client_consumed, **consumer_kwargs),
                 background=on_disconnect,
                 media_type="text/event-stream",
             )
         except Exception as exc:  # noqa: BLE001
             logger.error(f"Error setting up streaming for flow {flow_id}: {exc}")
-            error_payload = json.dumps({"error": str(exc), "success": False})
+            error_data: dict[str, Any] = {"error": str(exc), "success": False}
+            if identity.enabled and execution_session_id and public_session_id:
+                error_data = publicize_session_ids(
+                    error_data,
+                    execution_session_id=execution_session_id,
+                    public_session_id=public_session_id,
+                )
+            error_payload = json.dumps(error_data)
 
             async def error_stream():
                 yield f"data: {error_payload}\n\n"

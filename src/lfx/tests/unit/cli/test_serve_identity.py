@@ -13,6 +13,7 @@ import re
 import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+from uuid import UUID
 
 import httpx
 import jwt
@@ -27,8 +28,10 @@ from lfx.cli.serve_identity import (
     IdentityConfig,
     IdentityConfigError,
     IdentityVerifier,
+    ServingIdentityContext,
     _fetch_json,
     build_identity_verifier,
+    resolve_serving_identity,
 )
 from lfx.graph import Graph
 
@@ -228,6 +231,11 @@ class TestIdentityConfig:
         cfg = IdentityConfig(mode="header", trusted_header="X-Consumer-Username")
         assert IdentityConfig.from_env(cfg.to_env()) == cfg
 
+    def test_env_round_trip_preserves_optional_identity(self):
+        cfg = IdentityConfig(mode="header", trusted_header="X-Consumer-Username", required=False)
+        assert cfg.to_env()["LFX_SERVE_IDENTITY_REQUIRED"] == "0"
+        assert IdentityConfig.from_env(cfg.to_env()) == cfg
+
     def test_from_env_absent_is_off(self):
         assert IdentityConfig.from_env({}) == IdentityConfig(mode="off")
 
@@ -245,9 +253,39 @@ class TestIdentityVerifierJwt:
         token = _sign(keypair, {"email": "alice@example.com"})
         assert verifier.authenticate(self._headers(token)) == "alice@example.com"
 
+    @pytest.mark.parametrize("claim", [1, True, {"id": "alice"}])
+    def test_non_string_identity_claim_rejected(self, verifier, keypair, claim):
+        token = _sign(keypair, {"email": claim})
+        with pytest.raises(HTTPException) as exc:
+            verifier.authenticate(self._headers(token))
+        assert exc.value.status_code == 401
+        assert "must be a string" in exc.value.detail
+
+    def test_identity_claim_with_boundary_whitespace_rejected(self, verifier, keypair):
+        token = _sign(keypair, {"email": " alice@example.com "})
+        with pytest.raises(HTTPException) as exc:
+            verifier.authenticate(self._headers(token))
+        assert exc.value.status_code == 401
+
     def test_missing_token_rejected(self, verifier):
         with pytest.raises(HTTPException) as exc:
             verifier.authenticate({})
+        assert exc.value.status_code == 401
+
+    def test_optional_identity_accepts_omitted_but_not_present_empty_token(self, jwt_config, fetcher):
+        optional_config = IdentityConfig(
+            mode="jwt",
+            jwt_issuer=jwt_config.jwt_issuer,
+            jwt_audience=jwt_config.jwt_audience,
+            jwt_jwks_url=jwt_config.jwt_jwks_url,
+            claim=jwt_config.claim,
+            required=False,
+        )
+        optional_verifier = IdentityVerifier(optional_config, jwks_fetcher=fetcher)
+
+        assert optional_verifier.authenticate({}) is None
+        with pytest.raises(HTTPException) as exc:
+            optional_verifier.authenticate({"Authorization": ""})
         assert exc.value.status_code == 401
 
     def test_bad_signature_rejected(self, verifier):
@@ -607,6 +645,45 @@ class TestIdentityVerifierHeader:
             v.authenticate({})
         assert exc.value.status_code == 401
 
+    def test_optional_identity_accepts_omitted_header(self):
+        cfg = IdentityConfig(mode="header", trusted_header="X-Consumer-Username", required=False)
+        assert IdentityVerifier(cfg).authenticate({}) is None
+
+    @pytest.mark.parametrize("value", ["", "   "])
+    def test_optional_identity_rejects_present_empty_header(self, value):
+        cfg = IdentityConfig(mode="header", trusted_header="X-Consumer-Username", required=False)
+        with pytest.raises(HTTPException) as exc:
+            IdentityVerifier(cfg).authenticate({"X-Consumer-Username": value})
+        assert exc.value.status_code == 401
+
+    def test_identity_is_an_exact_opaque_string(self):
+        cfg = IdentityConfig(mode="header", trusted_header="X-Consumer-Username")
+        opaque_id = "tenant/a:subject=\u7528\u6237@example"
+        assert IdentityVerifier(cfg).authenticate({"X-Consumer-Username": opaque_id}) == opaque_id
+
+    @pytest.mark.parametrize("value", [" alice", "alice ", "\talice", "alice\n"])
+    def test_identity_rejects_boundary_whitespace(self, value):
+        cfg = IdentityConfig(mode="header", trusted_header="X-Consumer-Username")
+        with pytest.raises(HTTPException) as exc:
+            IdentityVerifier(cfg).authenticate({"X-Consumer-Username": value})
+        assert exc.value.status_code == 401
+
+    def test_identity_limit_is_measured_in_utf8_bytes(self):
+        cfg = IdentityConfig(mode="header", trusted_header="X-Consumer-Username")
+        verifier = IdentityVerifier(cfg)
+
+        assert verifier.authenticate({"X-Consumer-Username": "\u00e9" * 256}) == "\u00e9" * 256
+        with pytest.raises(HTTPException) as exc:
+            verifier.authenticate({"X-Consumer-Username": ("\u00e9" * 256) + "a"})
+        assert exc.value.status_code == 401
+
+    @pytest.mark.parametrize("value", ["user\nadmin", "user\u200badmin"])
+    def test_identity_rejects_control_and_format_characters(self, value):
+        cfg = IdentityConfig(mode="header", trusted_header="X-Consumer-Username")
+        with pytest.raises(HTTPException) as exc:
+            IdentityVerifier(cfg).authenticate({"X-Consumer-Username": value})
+        assert exc.value.status_code == 401
+
     def test_header_mode_emits_startup_warning(self):
         cfg = IdentityConfig(mode="header", trusted_header="X-Consumer-Username")
         registry = FlowRegistry()
@@ -615,7 +692,7 @@ class TestIdentityVerifierHeader:
         assert mock_logger.warning.called
         warned = " ".join(str(c.args[0]) for c in mock_logger.warning.call_args_list)
         assert "X-Consumer-Username" in warned
-        assert "topology" in warned.lower()
+        assert "network policy" in warned.lower()
 
     def test_header_mode_warns_on_guaranteed_console_channel(self):
         # The structlog logger is not reliably surfaced on the serve stdout path, so the
@@ -627,6 +704,86 @@ class TestIdentityVerifierHeader:
         assert mock_console.print.called
         printed = " ".join(str(c.args[0]) for c in mock_console.print.call_args_list)
         assert "X-Consumer-Username" in printed
+
+
+# ---------------------------------------------------------------------------
+# Serving identity storage projections
+# ---------------------------------------------------------------------------
+
+
+class TestServingIdentityContext:
+    def test_projection_conformance_vectors_preserve_durable_memory_compatibility(self):
+        context = ServingIdentityContext.from_end_user_id("opaque-user-7")
+
+        assert context.execution_user_id == "ea1a70af-e929-539d-98d0-15a764c04d27"
+        assert context.execution_session_id("thread-42", "flow-123") == (
+            "lfx-serving-v1:b7501d07ebb48ee6de95d8d56587e187be6a416e9dba0692d7f6a4a3ebc0eb21"
+        )
+
+    def test_identified_user_projects_to_a_stable_storage_safe_uuid(self):
+        opaque_id = "provider/acme:subject-42"
+        first = ServingIdentityContext.from_end_user_id(opaque_id)
+        second = ServingIdentityContext.from_end_user_id(opaque_id)
+        other = ServingIdentityContext.from_end_user_id("provider/acme:subject-43")
+
+        projected = UUID(first.execution_user_id)
+        assert projected.version == 5
+        assert first.execution_user_id == second.execution_user_id
+        assert first.execution_user_id != other.execution_user_id
+        assert opaque_id not in first.execution_user_id
+
+    def test_internal_session_composes_identity_public_session_and_flow(self):
+        context = ServingIdentityContext.from_end_user_id("opaque-user")
+        baseline = context.execution_session_id("thread-1", "flow-1")
+
+        assert baseline == context.execution_session_id("thread-1", "flow-1")
+        assert baseline != ServingIdentityContext.from_end_user_id("other-user").execution_session_id(
+            "thread-1", "flow-1"
+        )
+        assert baseline != context.execution_session_id("thread-2", "flow-1")
+        assert baseline != context.execution_session_id("thread-1", "flow-2")
+        assert baseline.startswith("lfx-serving-v1:")
+        assert "opaque-user" not in baseline
+
+    def test_internal_session_framing_has_no_delimiter_ambiguity(self):
+        left = ServingIdentityContext.from_end_user_id("a:b").execution_session_id("c", "flow")
+        right = ServingIdentityContext.from_end_user_id("a").execution_session_id("b:c", "flow")
+
+        assert left != right
+
+    def test_missing_public_session_falls_back_to_flow_id(self):
+        context = ServingIdentityContext.from_end_user_id("opaque-user")
+        assert context.public_session_id(None, "flow-1") == "flow-1"
+        assert context.execution_session_id(None, "flow-1") == context.execution_session_id("flow-1", "flow-1")
+
+    def test_anonymous_requests_get_distinct_internal_scopes(self):
+        with patch("lfx.cli.serve_identity.secrets.token_hex", side_effect=["request-a", "request-b"]):
+            first = ServingIdentityContext.from_end_user_id(None)
+            second = ServingIdentityContext.from_end_user_id(None)
+
+        assert first.enabled is True
+        assert first.end_user_id is None
+        assert first.execution_user_id is None
+        assert first.public_session_id("thread-1", "flow-1") == "thread-1"
+        assert first.execution_session_id("thread-1", "flow-1") != second.execution_session_id("thread-1", "flow-1")
+
+    def test_disabled_identity_preserves_legacy_session_and_user_behavior(self):
+        context = ServingIdentityContext.off()
+        assert context.enabled is False
+        assert context.execution_user_id is None
+        assert context.public_session_id(None, "flow-1") is None
+        assert context.execution_session_id(None, "flow-1") is None
+        assert context.execution_session_id("thread-1", "flow-1") == "thread-1"
+
+    def test_optional_omission_resolves_to_anonymous_not_disabled(self):
+        verifier = MagicMock()
+        verifier.authenticate.return_value = None
+
+        context = resolve_serving_identity(verifier, {})
+
+        assert context.enabled is True
+        assert context.end_user_id is None
+        verifier.authenticate.assert_called_once_with({})
 
 
 # ---------------------------------------------------------------------------
@@ -746,6 +903,7 @@ class TestServeCli:
         plain = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
         assert "--identity-mode" in plain
         assert "--identity-jwt-issuer" in plain
+        assert "--identity-optional" in plain
 
     def test_jwt_mode_without_issuer_fails_fast(self):
         from lfx.__main__ import app
@@ -798,8 +956,10 @@ class TestServeAppIdentityEndpoints:
     def test_off_mode_requires_no_identity_and_threads_none(self, real_graph):
         captured: dict = {}
 
-        async def mock_execute(graph, input_value, session_id=None, user_id=None):  # noqa: ARG001
+        async def mock_execute(_graph, _input_value, session_id=None, user_id=None, *, overwrite_session_id=False):
             captured["user_id"] = user_id
+            captured["session_id"] = session_id
+            captured["overwrite_session_id"] = overwrite_session_id
             return [], ""
 
         client = _client_with_verifier(real_graph, None)
@@ -810,15 +970,20 @@ class TestServeAppIdentityEndpoints:
             resp = client.post(f"/flows/{FLOW_ID}/run", json={"input_value": "hi"}, headers={"x-api-key": API_KEY})
         assert resp.status_code != 401
         assert captured["user_id"] is None  # off mode ⇒ no identity threaded
+        assert captured["session_id"] is None
+        assert captured["overwrite_session_id"] is False
 
-    def test_jwt_valid_token_threads_identity_into_run(self, real_graph, verifier, keypair):
+    def test_jwt_valid_token_projects_identity_and_scopes_run_session(self, real_graph, verifier, keypair):
         captured: dict = {}
 
-        async def mock_execute(graph, input_value, session_id=None, user_id=None):  # noqa: ARG001
+        async def mock_execute(_graph, _input_value, session_id=None, user_id=None, *, overwrite_session_id=False):
             captured["user_id"] = user_id
+            captured["session_id"] = session_id
+            captured["overwrite_session_id"] = overwrite_session_id
             return [], ""
 
-        token = _sign(keypair, {"email": "alice@example.com"})
+        end_user_id = "alice@example.com"
+        token = _sign(keypair, {"email": end_user_id})
         client = _client_with_verifier(real_graph, verifier)
         with (
             patch.dict(os.environ, {"LANGFLOW_API_KEY": API_KEY}),
@@ -826,20 +991,26 @@ class TestServeAppIdentityEndpoints:
         ):
             resp = client.post(
                 f"/flows/{FLOW_ID}/run",
-                json={"input_value": "hi"},
+                json={"input_value": "hi", "session_id": "thread-run"},
                 headers={"x-api-key": API_KEY, "Authorization": f"Bearer {token}"},
             )
         assert resp.status_code != 401
-        assert captured["user_id"] == "alice@example.com"
+        expected = ServingIdentityContext.from_end_user_id(end_user_id)
+        assert captured["user_id"] == expected.execution_user_id
+        assert captured["session_id"] == expected.execution_session_id("thread-run", FLOW_ID)
+        assert captured["overwrite_session_id"] is True
 
-    def test_jwt_valid_token_threads_identity_into_stream(self, real_graph, verifier, keypair):
+    def test_jwt_valid_token_projects_identity_and_scopes_stream_session(self, real_graph, verifier, keypair):
         captured: dict = {}
 
-        async def mock_execute(graph, input_value, session_id=None, user_id=None):  # noqa: ARG001
+        async def mock_execute(_graph, _input_value, session_id=None, user_id=None, *, overwrite_session_id=False):
             captured["user_id"] = user_id
+            captured["session_id"] = session_id
+            captured["overwrite_session_id"] = overwrite_session_id
             return [], ""
 
-        token = _sign(keypair, {"email": "bob@example.com"})
+        end_user_id = "bob@example.com"
+        token = _sign(keypair, {"email": end_user_id})
         client = _client_with_verifier(real_graph, verifier)
         with (
             patch.dict(os.environ, {"LANGFLOW_API_KEY": API_KEY}),
@@ -847,14 +1018,106 @@ class TestServeAppIdentityEndpoints:
             client.stream(
                 "POST",
                 f"/flows/{FLOW_ID}/stream",
-                json={"input_value": "hi"},
+                json={"input_value": "hi", "session_id": "thread-stream"},
                 headers={"x-api-key": API_KEY, "Authorization": f"Bearer {token}"},
             ) as resp,
         ):
             assert resp.status_code == 200
             for _ in resp.iter_bytes():
                 pass
-        assert captured["user_id"] == "bob@example.com"
+        expected = ServingIdentityContext.from_end_user_id(end_user_id)
+        assert captured["user_id"] == expected.execution_user_id
+        assert captured["session_id"] == expected.execution_session_id("thread-stream", FLOW_ID)
+        assert captured["overwrite_session_id"] is True
+
+    def test_legacy_stream_returns_public_session_on_the_wire(self, real_graph):
+        async def emit_message_with_execution_session(
+            graph,
+            input_request,
+            flow_id,
+            event_manager,
+            client_consumed_queue,
+            **_kwargs,
+        ):
+            del graph, flow_id, client_consumed_queue
+            event_manager.on_message(data={"session_id": input_request.session_id, "text": "hi"})
+            await event_manager.queue.put((None, None, time.time()))
+
+        public_session_id = "thread-public"
+        end_user_id = "wire-user"
+        context = ServingIdentityContext.from_end_user_id(end_user_id)
+        internal_session_id = context.execution_session_id(public_session_id, FLOW_ID)
+        cfg = IdentityConfig(mode="header", trusted_header="X-Consumer-Username")
+        client = _client_with_verifier(real_graph, build_identity_verifier(cfg))
+
+        with (
+            patch.dict(os.environ, {"LANGFLOW_API_KEY": API_KEY}),
+            patch(
+                "lfx.cli.serve_app.run_flow_generator_for_serve",
+                emit_message_with_execution_session,
+            ),
+            client.stream(
+                "POST",
+                f"/flows/{FLOW_ID}/stream",
+                json={"input_value": "hi", "session_id": public_session_id},
+                headers={"x-api-key": API_KEY, "X-Consumer-Username": end_user_id},
+            ) as resp,
+        ):
+            body = b"".join(resp.iter_bytes()).decode()
+
+        assert resp.status_code == 200
+        assert public_session_id in body
+        assert internal_session_id not in body
+
+    def test_legacy_run_error_returns_only_public_session_on_the_wire(self, real_graph):
+        public_session_id = "thread-public-error"
+        end_user_id = "wire-error-user"
+        context = ServingIdentityContext.from_end_user_id(end_user_id)
+        internal_session_id = context.execution_session_id(public_session_id, FLOW_ID)
+
+        async def fail_with_execution_session(_graph, _input_value, session_id=None, **_kwargs):
+            message = f"component failed in {session_id}"
+            raise RuntimeError(message)
+
+        cfg = IdentityConfig(mode="header", trusted_header="X-Consumer-Username")
+        client = _client_with_verifier(real_graph, build_identity_verifier(cfg))
+        with (
+            patch.dict(os.environ, {"LANGFLOW_API_KEY": API_KEY}),
+            patch("lfx.cli.serve_app.execute_graph_with_capture", fail_with_execution_session),
+        ):
+            response = client.post(
+                f"/flows/{FLOW_ID}/run",
+                json={"input_value": "hi", "session_id": public_session_id},
+                headers={"x-api-key": API_KEY, "X-Consumer-Username": end_user_id},
+            )
+
+        assert response.status_code == 500
+        assert public_session_id in response.text
+        assert internal_session_id not in response.text
+
+    def test_legacy_run_logs_return_only_public_session_on_the_wire(self, real_graph):
+        public_session_id = "thread-public-log"
+        end_user_id = "wire-log-user"
+        context = ServingIdentityContext.from_end_user_id(end_user_id)
+        internal_session_id = context.execution_session_id(public_session_id, FLOW_ID)
+
+        async def log_execution_session(_graph, _input_value, session_id=None, **_kwargs):
+            return [], f"component log for {session_id}"
+
+        cfg = IdentityConfig(mode="header", trusted_header="X-Consumer-Username")
+        client = _client_with_verifier(real_graph, build_identity_verifier(cfg))
+        with (
+            patch.dict(os.environ, {"LANGFLOW_API_KEY": API_KEY}),
+            patch("lfx.cli.serve_app.execute_graph_with_capture", log_execution_session),
+        ):
+            response = client.post(
+                f"/flows/{FLOW_ID}/run",
+                json={"input_value": "hi", "session_id": public_session_id},
+                headers={"x-api-key": API_KEY, "X-Consumer-Username": end_user_id},
+            )
+
+        assert public_session_id in response.text
+        assert internal_session_id not in response.text
 
     def test_jwt_invalid_token_rejected_before_execution(self, real_graph, verifier):
         execute = MagicMock()
@@ -891,7 +1154,15 @@ class TestServeAppIdentityEndpoints:
     def test_header_mode_threads_identity(self, real_graph):
         captured: dict = {}
 
-        async def mock_execute(graph, input_value, session_id=None, user_id=None):  # noqa: ARG001
+        async def mock_execute(
+            _graph,
+            _input_value,
+            _session_id=None,
+            user_id=None,
+            *,
+            _overwrite_session_id=False,
+            **_kwargs,
+        ):
             captured["user_id"] = user_id
             return [], ""
 
@@ -907,7 +1178,34 @@ class TestServeAppIdentityEndpoints:
                 headers={"x-api-key": API_KEY, "X-Consumer-Username": "kong-user-7"},
             )
         assert resp.status_code != 401
-        assert captured["user_id"] == "kong-user-7"
+        assert captured["user_id"] == ServingIdentityContext.from_end_user_id("kong-user-7").execution_user_id
+
+    def test_optional_anonymous_requests_do_not_share_internal_session(self, real_graph):
+        captured_sessions: list[str] = []
+
+        async def mock_execute(_graph, _input_value, session_id=None, user_id=None, *, overwrite_session_id=False):
+            assert user_id is None
+            assert overwrite_session_id is True
+            captured_sessions.append(session_id)
+            return [], ""
+
+        cfg = IdentityConfig(mode="header", trusted_header="X-Consumer-Username", required=False)
+        client = _client_with_verifier(real_graph, build_identity_verifier(cfg))
+        with (
+            patch.dict(os.environ, {"LANGFLOW_API_KEY": API_KEY}),
+            patch("lfx.cli.serve_app.execute_graph_with_capture", mock_execute),
+            patch("lfx.cli.serve_identity.secrets.token_hex", side_effect=["anonymous-a", "anonymous-b"]),
+        ):
+            for _ in range(2):
+                resp = client.post(
+                    f"/flows/{FLOW_ID}/run",
+                    json={"input_value": "hi", "session_id": "shared-client-thread"},
+                    headers={"x-api-key": API_KEY},
+                )
+                assert resp.status_code != 401
+
+        assert len(captured_sessions) == 2
+        assert captured_sessions[0] != captured_sessions[1]
 
     def test_workflow_invalid_token_rejected_before_execution(self, real_graph, verifier):
         """POST /workflows must enforce the identity mode like /flows/{id}/run (no bypass)."""
@@ -925,14 +1223,16 @@ class TestServeAppIdentityEndpoints:
         assert resp.status_code == 401
         run.assert_not_called()
 
-    def test_workflow_sync_threads_identity(self, real_graph, verifier, keypair):
+    def test_workflow_sync_projects_identity_and_returns_public_session(self, real_graph, verifier, keypair):
         captured: dict = {}
 
         async def mock_run(graph, flow_id, **_kwargs):  # noqa: ARG001
             captured["user_id"] = graph.user_id
+            captured["session_id"] = _kwargs["session_id"]
             return [], "sess"
 
-        token = _sign(keypair, {"email": "carol@example.com"})
+        end_user_id = "carol@example.com"
+        token = _sign(keypair, {"email": end_user_id})
         client = _client_with_verifier(real_graph, verifier)
         with (
             patch.dict(os.environ, {"LANGFLOW_API_KEY": API_KEY}),
@@ -940,20 +1240,34 @@ class TestServeAppIdentityEndpoints:
         ):
             resp = client.post(
                 "/api/v2/workflows",
-                json={"flow_id": FLOW_ID, "input_value": "hi", "mode": "sync"},
+                json={"flow_id": FLOW_ID, "input_value": "hi", "mode": "sync", "session_id": "thread-sync"},
                 headers={"x-api-key": API_KEY, "Authorization": f"Bearer {token}"},
             )
         assert resp.status_code != 401
-        assert captured["user_id"] == "carol@example.com"
+        expected = ServingIdentityContext.from_end_user_id(end_user_id)
+        assert captured["user_id"] == expected.execution_user_id
+        assert captured["session_id"] == expected.execution_session_id("thread-sync", FLOW_ID)
+        assert resp.json()["session_id"] == "thread-sync"
 
-    def test_workflow_stream_threads_identity(self, real_graph, verifier, keypair):
+    def test_workflow_stream_projects_identity_and_scopes_session(self, real_graph, verifier, keypair):
         captured: dict = {}
 
-        async def mock_execute(graph, input_value, session_id=None, user_id=None, event_manager=None):  # noqa: ARG001
+        async def mock_execute(
+            _graph,
+            _input_value,
+            session_id=None,
+            user_id=None,
+            _event_manager=None,
+            *,
+            _overwrite_session_id=False,
+            **_kwargs,
+        ):
             captured["user_id"] = user_id
+            captured["session_id"] = session_id
             return [], ""
 
-        token = _sign(keypair, {"email": "dave@example.com"})
+        end_user_id = "dave@example.com"
+        token = _sign(keypair, {"email": end_user_id})
         client = _client_with_verifier(real_graph, verifier)
         with (
             patch.dict(os.environ, {"LANGFLOW_API_KEY": API_KEY}),
@@ -961,14 +1275,90 @@ class TestServeAppIdentityEndpoints:
             client.stream(
                 "POST",
                 "/api/v2/workflows",
-                json={"flow_id": FLOW_ID, "input_value": "hi", "mode": "stream"},
+                json={"flow_id": FLOW_ID, "input_value": "hi", "mode": "stream", "session_id": "thread-stream"},
                 headers={"x-api-key": API_KEY, "Authorization": f"Bearer {token}"},
             ) as resp,
         ):
             assert resp.status_code == 200
             for _ in resp.iter_bytes():
                 pass
-        assert captured["user_id"] == "dave@example.com"
+        expected = ServingIdentityContext.from_end_user_id(end_user_id)
+        assert captured["user_id"] == expected.execution_user_id
+        assert captured["session_id"] == expected.execution_session_id("thread-stream", FLOW_ID)
+
+    def test_workflow_langflow_stream_returns_public_session_on_the_wire(self, real_graph):
+        async def emit_message(
+            _graph,
+            _input_value,
+            session_id=None,
+            event_manager=None,
+            **_kwargs,
+        ):
+            event_manager.on_message(data={"session_id": session_id, "text": "hi"})
+            return [], ""
+
+        public_session_id = "thread-public-v2"
+        end_user_id = "wire-user-v2"
+        context = ServingIdentityContext.from_end_user_id(end_user_id)
+        internal_session_id = context.execution_session_id(public_session_id, FLOW_ID)
+        cfg = IdentityConfig(mode="header", trusted_header="X-Consumer-Username")
+        client = _client_with_verifier(real_graph, build_identity_verifier(cfg))
+
+        with (
+            patch.dict(os.environ, {"LANGFLOW_API_KEY": API_KEY}),
+            patch("lfx.workflow.router.execute_graph_with_capture", emit_message),
+            client.stream(
+                "POST",
+                "/api/v2/workflows",
+                json={
+                    "flow_id": FLOW_ID,
+                    "input_value": "hi",
+                    "mode": "stream",
+                    "session_id": public_session_id,
+                    "stream_protocol": "langflow",
+                },
+                headers={"x-api-key": API_KEY, "X-Consumer-Username": end_user_id},
+            ) as resp,
+        ):
+            body = b"".join(resp.iter_bytes()).decode()
+
+        assert resp.status_code == 200
+        assert public_session_id in body
+        assert internal_session_id not in body
+
+    def test_workflow_stream_error_returns_only_public_session_on_the_wire(self, real_graph):
+        public_session_id = "thread-public-v2-error"
+        end_user_id = "wire-user-v2-error"
+        context = ServingIdentityContext.from_end_user_id(end_user_id)
+        internal_session_id = context.execution_session_id(public_session_id, FLOW_ID)
+
+        async def fail_with_execution_session(_graph, _input_value, session_id=None, **_kwargs):
+            message = f"stream failed in {session_id}"
+            raise RuntimeError(message)
+
+        cfg = IdentityConfig(mode="header", trusted_header="X-Consumer-Username")
+        client = _client_with_verifier(real_graph, build_identity_verifier(cfg))
+        with (
+            patch.dict(os.environ, {"LANGFLOW_API_KEY": API_KEY}),
+            patch("lfx.workflow.router.execute_graph_with_capture", fail_with_execution_session),
+            client.stream(
+                "POST",
+                "/api/v2/workflows",
+                json={
+                    "flow_id": FLOW_ID,
+                    "input_value": "hi",
+                    "mode": "stream",
+                    "session_id": public_session_id,
+                    "stream_protocol": "langflow",
+                },
+                headers={"x-api-key": API_KEY, "X-Consumer-Username": end_user_id},
+            ) as response,
+        ):
+            body = b"".join(response.iter_bytes()).decode()
+
+        assert response.status_code == 200
+        assert public_session_id in body
+        assert internal_session_id not in body
 
 
 class TestExecuteGraphUserIdThreading:

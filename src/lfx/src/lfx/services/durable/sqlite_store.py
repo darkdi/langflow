@@ -96,14 +96,24 @@ class SqliteDurableJobStore:
         flow_id: str,
         user_id: str,
         job_type: JobType = JobType.WORKFLOW,
+        job_metadata: dict[str, Any] | None = None,
     ) -> None:
         def op(conn: sqlite3.Connection) -> None:
             now = _utcnow()
             try:
                 conn.execute(
                     "INSERT INTO jobs (job_id, flow_id, user_id, job_type, status, job_metadata,"
-                    " created_at, updated_at) VALUES (?, ?, ?, ?, ?, '{}', ?, ?)",
-                    (job_id, flow_id, user_id, job_type.value, JobStatus.QUEUED.value, now, now),
+                    " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        job_id,
+                        flow_id,
+                        user_id,
+                        job_type.value,
+                        JobStatus.QUEUED.value,
+                        json.dumps(job_metadata or {}),
+                        now,
+                        now,
+                    ),
                 )
             except sqlite3.IntegrityError as exc:
                 msg = f"Job {job_id} already exists"
@@ -258,13 +268,20 @@ class SqliteDurableJobStore:
 
         return await self._run(op)
 
-    async def suspended_job_ids_for_flow(self, flow_id: str) -> list[str]:
+    async def suspended_job_ids_for_flow(self, flow_id: str, user_id: str, session_id: str | None = None) -> list[str]:
         def op(conn: sqlite3.Connection) -> list[str]:
             rows = conn.execute(
-                "SELECT job_id FROM jobs WHERE flow_id = ? AND status = ? AND job_type = ? ORDER BY created_at",
-                (flow_id, JobStatus.SUSPENDED.value, JobType.WORKFLOW.value),
+                "SELECT job_id, job_metadata FROM jobs WHERE flow_id = ? AND user_id = ? AND status = ? "
+                "AND job_type = ? ORDER BY created_at",
+                (flow_id, user_id, JobStatus.SUSPENDED.value, JobType.WORKFLOW.value),
             ).fetchall()
-            return [row["job_id"] for row in rows]
+            if session_id is None:
+                return [row["job_id"] for row in rows]
+            return [
+                row["job_id"]
+                for row in rows
+                if (json.loads(row["job_metadata"] or "{}")).get("public_session_id") == session_id
+            ]
 
         return await self._run(op)
 

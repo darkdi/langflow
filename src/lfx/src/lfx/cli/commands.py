@@ -326,6 +326,7 @@ def serve_command(
     identity_claim: str = "sub",
     identity_jwt_header: str = "Authorization",
     identity_header: str = "X-Consumer-Username",
+    identity_required: bool = True,
     identity_jwt_allow_insecure_http: bool = False,
     upgrade_flow: str | None = None,
 ) -> None:
@@ -400,6 +401,7 @@ def serve_command(
             claim=identity_claim,
             jwt_header=identity_jwt_header,
             trusted_header=identity_header,
+            required=identity_required,
             allow_insecure_http=identity_jwt_allow_insecure_http,
         )
     except IdentityConfigError as e:

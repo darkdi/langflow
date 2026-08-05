@@ -54,6 +54,7 @@ from lfx.workflow.converters import (
     parse_workflow_run_request,
     run_response_to_workflow_response,
 )
+from lfx.workflow.session_visibility import publicize_session_ids
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -296,7 +297,13 @@ def _format_sse(data_json: str, seq: int) -> bytes:
 
 
 async def stream_workflow_frames(
-    graph: Graph, parsed: ParsedWorkflowRun, adapter: StreamAdapter, *, user_id: str | None = None
+    graph: Graph,
+    parsed: ParsedWorkflowRun,
+    adapter: StreamAdapter,
+    *,
+    user_id: str | None = None,
+    execution_session_id: str | None = None,
+    public_session_id: str | None = None,
 ) -> AsyncIterator[bytes]:
     """Run a flow and stream its events through ``adapter`` as SSE frames.
 
@@ -347,7 +354,14 @@ async def stream_workflow_frames(
             if value is None:
                 break
             payload = json.loads(value.decode("utf-8"))
-            for event in adapter.translate(payload.get("event", ""), payload.get("data") or {}):
+            event_data = payload.get("data") or {}
+            if execution_session_id and public_session_id:
+                event_data = publicize_session_ids(
+                    event_data,
+                    execution_session_id=execution_session_id,
+                    public_session_id=public_session_id,
+                )
+            for event in adapter.translate(payload.get("event", ""), event_data):
                 yield _format_sse(event.data_json, seq)
                 seq += 1
         for event in adapter.final_events():
@@ -357,7 +371,14 @@ async def stream_workflow_frames(
         # cooperative error reached the queue, emit the adapter's error event(s).
         if drive_error is not None:
             for event in adapter.error_events(drive_error):
-                yield _format_sse(event.data_json, seq)
+                data_json = event.data_json
+                if execution_session_id and public_session_id:
+                    data_json = publicize_session_ids(
+                        data_json,
+                        execution_session_id=execution_session_id,
+                        public_session_id=public_session_id,
+                    )
+                yield _format_sse(data_json, seq)
                 seq += 1
     finally:
         if not run_task.done():

@@ -19,15 +19,20 @@ plus api-key auth) and a thin route-registration helper.
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException, status
 
+from lfx.cli.serve_identity import ServingIdentityContext, resolve_serving_identity
+from lfx.run._defaults import apply_run_defaults
 from lfx.utils.flow_validation import validate_flow_for_current_settings
 from lfx.workflow.host import ResolvedFlow, WorkflowHostBase
 
 if TYPE_CHECKING:
     from fastapi import Request
+
+    from lfx.workflow.converters import ParsedWorkflowRun
 
 
 class ServeWorkflowHost(WorkflowHostBase):
@@ -65,12 +70,36 @@ class ServeWorkflowHost(WorkflowHostBase):
         header_param = await api_key_header(request)
         self._verify_api_key(request, query_param, header_param)
 
-        verifier = request.app.state.identity_verifier
-        return verifier.authenticate(request.headers) if verifier is not None else None
+        return resolve_serving_identity(request.app.state.identity_verifier, request.headers)
 
     def _run_user_id(self, caller: Any) -> str | None:
-        """Serve's ``resolve_caller`` returns the verified user id, so thread it directly."""
-        return caller
+        """Return the storage-safe projection of the opaque gateway identity."""
+        if not isinstance(caller, ServingIdentityContext):
+            return None
+        return caller.execution_user_id
+
+    def _prepare_execution(
+        self,
+        parsed: ParsedWorkflowRun,
+        flow: ResolvedFlow,
+        caller: Any,
+    ) -> tuple[ParsedWorkflowRun, str | None]:
+        """Bind serving memory to identity + public session without exposing the key."""
+        if not isinstance(caller, ServingIdentityContext) or not caller.enabled:
+            return parsed, None
+
+        public_session_id = caller.public_session_id(parsed.session_id, flow.flow_id)
+        execution_session_id = caller.execution_session_id(parsed.session_id, flow.flow_id)
+        execution = replace(parsed, session_id=execution_session_id)
+        user_id = caller.execution_user_id
+        apply_run_defaults(
+            flow.graph,
+            session_id=execution_session_id,
+            user_id=user_id,
+            overwrite_user_id=user_id is not None,
+            overwrite_session_id=True,
+        )
+        return execution, public_session_id
 
     async def get_flow(self, flow_id: str, caller: Any) -> ResolvedFlow:  # noqa: ARG002
         hit = self._registry.get(flow_id)

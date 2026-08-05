@@ -147,6 +147,58 @@ curl -X POST http://localhost:8000/flows/$FLOW_ID/run \
 </TabItem>
 </Tabs>
 
+## Forward end-user identity from a gateway
+
+Use header identity mode when `lfx serve` runs behind an authenticating gateway in a serving plane:
+
+```bash
+uv run lfx serve ./flows/ \
+  --identity-mode header \
+  --identity-header X-Consumer-Username \
+  --identity-required
+```
+
+The configured header contains a deterministic per-user key. LFX treats the value as opaque and doesn't interpret it as an Editor user ID. The gateway can derive an opaque key from the user's stable `(provider, sub)` identity; avoid mutable identifiers such as email addresses or usernames, and don't forward the JWT itself in header mode.
+
+In `header` mode, LFX trusts the header value and doesn't validate the user's IdP JWT. The gateway is therefore the authentication trust boundary and must:
+
+- Validate the user's credential before forwarding the request.
+- Remove any client-supplied copy of the identity header, then set its own value for an authenticated user.
+- Omit the header entirely for an anonymous request. Don't send an empty header value.
+
+The default header name is `X-Consumer-Username`, but it is configurable with `--identity-header`. The configured name and the name injected by the gateway must match. Treat the default as provisional until your gateway and serving-plane deployment agree on a canonical header name.
+
+:::warning
+
+Header identity mode is safe only when callers can't bypass the gateway. Restrict direct access to the serving listener with deployment-level controls such as an internal-only listener, a Kubernetes NetworkPolicy, mTLS, or an allowlist. LFX can't enforce this network topology itself.
+
+:::
+
+Identity is required by default when header mode is enabled, and a request without the configured header receives `401 Unauthorized`. Use `--identity-optional` to explicitly allow anonymous callers. In that mode, anonymous means the header is absent; an empty header is still invalid. Anonymous sync and stream requests receive request-isolated memory. Durable background submission requires a stable end-user identity and rejects anonymous callers.
+
+The `LANGFLOW_API_KEY` requirement remains in effect in both cases. End-user identity scopes runtime state; it doesn't replace service authentication through the `x-api-key` header.
+
+An identified request looks like this:
+
+```bash
+curl -X POST http://localhost:8000/flows/$FLOW_ID/run \
+  -H "Content-Type: application/json" \
+  -H "x-api-key: $LANGFLOW_API_KEY" \
+  -H "X-Consumer-Username: opaque-stable-user-key" \
+  -d '{"input_value": "Hello", "session_id": "thread-42"}'
+```
+
+An anonymous request omits the identity header entirely:
+
+```bash
+curl -X POST http://localhost:8000/flows/$FLOW_ID/run \
+  -H "Content-Type: application/json" \
+  -H "x-api-key: $LANGFLOW_API_KEY" \
+  -d '{"input_value": "Hello", "session_id": "thread-42"}'
+```
+
+For identified requests, LFX isolates memory within each flow by both the opaque end-user identity and the client-provided `session_id`. This preserves multiple parallel conversations for one user and prevents two users who submit the same `session_id` from sharing memory. If the client omits `session_id`, LFX uses `flow_id` as the conversation key before applying the end-user scope. Clients should continue sending their own `session_id`; they shouldn't construct LFX's internal scoped key.
+
 ## Serve multiple flows
 
 To serve multiple flows, pass a directory to `lfx serve` to load all `.json` flows at server startup:

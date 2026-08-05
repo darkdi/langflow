@@ -214,8 +214,9 @@ def register(app: typer.Typer) -> None:
             help=(
                 "Per-user identity forwarding mode. 'off' (default) ignores caller identity. "
                 "'jwt' verifies a signed JWT (Authorization: Bearer or --identity-jwt-header) and "
-                "threads its claim as user_id. 'header' trusts a plain gateway header verbatim "
-                "(weaker; safe only when network policy guarantees the gateway is the sole caller)."
+                "uses its claim as an opaque end-user key. 'header' trusts an opaque key injected "
+                "by an authenticating gateway; the gateway must strip client copies and network "
+                "policy must make it the serving pod's sole caller."
             ),
         ),
         identity_jwt_issuer: str | None = typer.Option(
@@ -236,7 +237,7 @@ def register(app: typer.Typer) -> None:
         identity_claim: str = typer.Option(
             "sub",
             "--identity-claim",
-            help="JWT claim used as the caller identity (user_id). Defaults to 'sub'.",
+            help="JWT claim used as the opaque end-user key. Defaults to 'sub'.",
         ),
         identity_jwt_header: str = typer.Option(
             "Authorization",
@@ -246,7 +247,16 @@ def register(app: typer.Typer) -> None:
         identity_header: str = typer.Option(
             "X-Consumer-Username",
             "--identity-header",
-            help="Plain header trusted as identity in header mode. Defaults to X-Consumer-Username.",
+            help="Gateway-injected opaque end-user header trusted in header mode. Defaults to X-Consumer-Username.",
+        ),
+        identity_required: bool = typer.Option(
+            True,
+            "--identity-required/--identity-optional",
+            help=(
+                "Require identity whenever identity mode is enabled (default). "
+                "--identity-optional treats an omitted header/token as anonymous; "
+                "a present-but-empty value is still rejected."
+            ),
         ),
         identity_jwt_allow_insecure_http: bool = typer.Option(
             False,
@@ -287,5 +297,6 @@ def register(app: typer.Typer) -> None:
             identity_claim=identity_claim,
             identity_jwt_header=identity_jwt_header,
             identity_header=identity_header,
+            identity_required=identity_required,
             identity_jwt_allow_insecure_http=identity_jwt_allow_insecure_http,
         )

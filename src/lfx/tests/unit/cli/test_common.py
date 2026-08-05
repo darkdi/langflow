@@ -492,6 +492,35 @@ class TestGraphExecution:
         pinned_vertex.update_raw_params.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_execute_graph_can_force_scoped_session_over_hardcoded_memory_value(self):
+        """Serving identity must override a flow-authored Memory namespace.
+
+        The default remains non-overwriting (covered above); only the explicit
+        serving-identity flag makes the derived per-user session authoritative.
+        """
+
+        async def mock_async_start(inputs, **kwargs):  # noqa: ARG001
+            yield MagicMock(results={"text": "ok"})
+
+        mock_graph = MagicMock()
+        mock_graph.context = {}
+        mock_graph.async_start = mock_async_start
+        pinned_vertex = MagicMock()
+        pinned_vertex.raw_params = {"session_id": "hardcoded-in-flow"}
+        pinned_vertex.update_raw_params = MagicMock()
+        mock_graph.has_session_id_vertices = ["memory-pinned"]
+        mock_graph.get_vertex = MagicMock(return_value=pinned_vertex)
+
+        await execute_graph_with_capture(
+            mock_graph,
+            "test input",
+            session_id="lfx-serving-v1:scoped",
+            overwrite_session_id=True,
+        )
+
+        pinned_vertex.update_raw_params.assert_called_once_with({"session_id": "lfx-serving-v1:scoped"}, overwrite=True)
+
+    @pytest.mark.asyncio
     async def test_execute_graph_autogenerates_user_id_when_unset(self):
         """When the graph arrives without a user_id (typical for lfx serve), assign a UUID.
 

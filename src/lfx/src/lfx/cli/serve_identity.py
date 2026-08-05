@@ -1,7 +1,8 @@
 """Per-user identity forwarding for ``lfx serve``.
 
-This module lets ``lfx serve`` *consume* an upstream identity and thread it
-into flow execution as ``user_id``.
+This module lets ``lfx serve`` *consume* an upstream identity and use it to
+isolate runtime state. The public identity is projected into storage-safe
+internal identifiers; it is never treated as an Editor user UUID.
 
 Two modes carry identity, plus an off switch:
 
@@ -11,16 +12,18 @@ Two modes carry identity, plus an off switch:
 
 ``jwt``
     A signed JWT (``Authorization: Bearer`` or a configured header) is verified
-    against the issuer's JWKS before its identity claim is trusted. Missing or
-    invalid tokens are rejected with 401. This is the recommended secure mode
-    when identity forwarding is enabled (note: ``off`` is the actual default).
+    against the issuer's JWKS before its identity claim is trusted.
 
 ``header``
-    A plain gateway header (e.g. ``X-Consumer-Username``) is trusted verbatim.
-    This is the *weaker* mode — its safety rests entirely on network topology
-    (the gateway being the only reachable caller), so it logs a loud startup
-    warning naming that assumption. It exists because Kong OSS key-auth callers
-    have no JWT.
+    A plain gateway header (e.g. ``X-Consumer-Username``) is trusted as an opaque
+    end-user key. The gateway is the trust boundary: it must validate the user's
+    credential and strip/replace any client-supplied copy of the header. Safety
+    also depends on topology making the gateway the serving pod's only caller,
+    so this mode logs a loud startup warning naming those assumptions.
+
+Enabled modes reject a missing identity by default. Operators may explicitly
+allow anonymous requests; anonymous means the header/token is omitted entirely,
+while a present-but-empty value remains invalid.
 
 The verifier owns a small, per-process, TTL'd JWKS cache. It is prefetched at
 startup so the first request never pays the fetch round-trip, and JWKS fetch
@@ -29,10 +32,14 @@ failures degrade the *request* (401), never the server.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import secrets
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, ClassVar, Literal
+from uuid import UUID, uuid5
 
 import httpx
 import jwt
@@ -67,6 +74,7 @@ ENV_JWT_JWKS_URL = "LFX_SERVE_IDENTITY_JWT_JWKS_URL"
 ENV_CLAIM = "LFX_SERVE_IDENTITY_CLAIM"
 ENV_JWT_HEADER = "LFX_SERVE_IDENTITY_JWT_HEADER"
 ENV_TRUSTED_HEADER = "LFX_SERVE_IDENTITY_HEADER"
+ENV_REQUIRED = "LFX_SERVE_IDENTITY_REQUIRED"
 ENV_ALLOW_INSECURE_HTTP = "LFX_SERVE_IDENTITY_ALLOW_INSECURE_HTTP"
 
 # Every identity env key — used by the parent to clean up after uvicorn.run().
@@ -78,8 +86,18 @@ IDENTITY_ENV_KEYS: tuple[str, ...] = (
     ENV_CLAIM,
     ENV_JWT_HEADER,
     ENV_TRUSTED_HEADER,
+    ENV_REQUIRED,
     ENV_ALLOW_INSECURE_HTTP,
 )
+
+# Opaque gateway identities are request metadata, not Editor user UUIDs. Project
+# them into a separate UUID namespace before setting ``graph.user_id`` so the
+# DB-backed MessageTable UUID column can safely store the value without confusing
+# it with an Editor principal.
+_SERVING_USER_NAMESPACE = UUID("6a6f6164-2a69-5d95-8f9e-20bd3f47520f")
+_SERVING_SESSION_DOMAIN = b"langflow-serving-session-v1\x00"
+_SERVING_SESSION_PREFIX = "lfx-serving-v1:"
+_MAX_IDENTITY_BYTES = 512
 
 
 class IdentityConfigError(ValueError):
@@ -124,6 +142,9 @@ class IdentityConfig:
     jwt_header: str = "Authorization"
     # Header trusted verbatim in ``header`` mode.
     trusted_header: str = "X-Consumer-Username"
+    # Preserve the fail-closed behavior unless an operator explicitly allows
+    # anonymous requests. A present-but-empty identity is always invalid.
+    required: bool = True
     # Allow plaintext http:// for the JWKS/issuer (dev/test only). Off by default:
     # a MITM of a plaintext JWKS response forges identities, so HTTPS is required.
     allow_insecure_http: bool = False
@@ -189,6 +210,7 @@ class IdentityConfig:
         env[ENV_CLAIM] = self.claim
         env[ENV_JWT_HEADER] = self.jwt_header
         env[ENV_TRUSTED_HEADER] = self.trusted_header
+        env[ENV_REQUIRED] = "1" if self.required else "0"
         if self.allow_insecure_http:
             env[ENV_ALLOW_INSECURE_HTTP] = "1"
         return env
@@ -208,8 +230,99 @@ class IdentityConfig:
             claim=environ.get(ENV_CLAIM, defaults.claim),
             jwt_header=environ.get(ENV_JWT_HEADER, defaults.jwt_header),
             trusted_header=environ.get(ENV_TRUSTED_HEADER, defaults.trusted_header),
+            required=environ.get(ENV_REQUIRED, "1") != "0",
             allow_insecure_http=environ.get(ENV_ALLOW_INSECURE_HTTP) == "1",
         )
+
+
+def _framed_digest(*values: str) -> str:
+    """Hash length-framed values without delimiter ambiguity or identity disclosure."""
+    digest = hashlib.sha256(_SERVING_SESSION_DOMAIN)
+    for value in values:
+        encoded = value.encode()
+        digest.update(len(encoded).to_bytes(8, "big"))
+        digest.update(encoded)
+    return digest.hexdigest()
+
+
+def _validate_identity_text(value: str, *, missing_detail: str) -> str:
+    """Validate one exact opaque identity without collapsing distinct principals."""
+    if not value or not value.strip():
+        raise HTTPException(status_code=401, detail=missing_detail)
+    if value != value.strip():
+        raise HTTPException(status_code=401, detail="Identity value has leading or trailing whitespace")
+    if any(unicodedata.category(char).startswith("C") for char in value):
+        raise HTTPException(status_code=401, detail="Identity value contains control characters")
+    if len(value.encode("utf-8")) > _MAX_IDENTITY_BYTES:
+        raise HTTPException(status_code=401, detail="Identity value is too long")
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class ServingIdentityContext:
+    """One request's opaque serving identity and its storage-safe projections."""
+
+    enabled: bool
+    end_user_id: str | None = None
+    anonymous_scope: str | None = None
+
+    @classmethod
+    def off(cls) -> ServingIdentityContext:
+        """Return the pre-identity behavior used when identity mode is disabled."""
+        return cls(enabled=False)
+
+    @classmethod
+    def from_end_user_id(cls, end_user_id: str | None) -> ServingIdentityContext:
+        """Build an identified context or a request-isolated anonymous context."""
+        if end_user_id is None:
+            return cls(enabled=True, anonymous_scope=secrets.token_hex(16))
+        return cls(enabled=True, end_user_id=end_user_id)
+
+    @property
+    def execution_user_id(self) -> str | None:
+        """Return a stable UUID projection suitable for UUID-backed runtime stores."""
+        if self.end_user_id is None:
+            return None
+        return str(uuid5(_SERVING_USER_NAMESPACE, self.end_user_id))
+
+    def public_session_id(self, client_session_id: str | None, flow_id: str) -> str | None:
+        """Return the client-visible thread, preserving legacy off-mode behavior."""
+        if client_session_id is not None and (not isinstance(client_session_id, str) or not client_session_id.strip()):
+            msg = "session_id was provided but is empty or whitespace"
+            raise ValueError(msg)
+        if not self.enabled:
+            return client_session_id
+        return client_session_id or flow_id
+
+    def execution_session_id(self, client_session_id: str | None, flow_id: str) -> str | None:
+        """Return the internal memory namespace for this serving request.
+
+        Identified requests are stable across calls and isolated by flow as well
+        as end user and client session; explicit session IDs are not global
+        cross-flow capabilities. Anonymous requests use a per-request nonce, so
+        a caller cannot read another anonymous caller's durable memory merely by
+        guessing its client-controlled session id.
+        """
+        public_session_id = self.public_session_id(client_session_id, flow_id)
+        if not self.enabled:
+            return public_session_id
+        if public_session_id is None:  # pragma: no cover - enabled mode always falls back to flow_id
+            return None
+        scope = self.end_user_id or self.anonymous_scope
+        if scope is None:  # pragma: no cover - constructors always provide one
+            msg = "Serving identity scope is unavailable"
+            raise RuntimeError(msg)
+        return _SERVING_SESSION_PREFIX + _framed_digest(flow_id, scope, public_session_id)
+
+
+def resolve_serving_identity(
+    verifier: IdentityVerifier | None,
+    headers: Mapping[str, str],
+) -> ServingIdentityContext:
+    """Resolve one request without conflating disabled and anonymous identity."""
+    if verifier is None:
+        return ServingIdentityContext.off()
+    return ServingIdentityContext.from_end_user_id(verifier.authenticate(headers))
 
 
 class _SigningKeyUnavailableError(Exception):
@@ -331,7 +444,7 @@ class _JwksCache:
 
 
 class IdentityVerifier:
-    """Resolves a verified ``user_id`` from request headers per :class:`IdentityConfig`."""
+    """Resolve an opaque end-user key from request headers per :class:`IdentityConfig`."""
 
     _ALLOWED_ALGS: ClassVar[frozenset[str]] = frozenset(ALLOWED_ALGORITHMS)
 
@@ -406,11 +519,13 @@ class IdentityVerifier:
             return self._authenticate_header(headers)
         return self._authenticate_jwt(headers)
 
-    def _authenticate_header(self, headers: Mapping[str, str]) -> str:
+    def _authenticate_header(self, headers: Mapping[str, str]) -> str | None:
         value = headers.get(self._config.trusted_header)
-        if not value or not value.strip():
+        if value is None:
+            if not self._config.required:
+                return None
             raise HTTPException(status_code=401, detail="Missing identity header")
-        return value.strip()
+        return _validate_identity_text(value, missing_detail="Missing identity header")
 
     def _extract_token(self, headers: Mapping[str, str]) -> str | None:
         raw = headers.get(self._config.jwt_header)
@@ -421,7 +536,10 @@ class IdentityVerifier:
             return raw[len("bearer ") :].strip()
         return raw
 
-    def _authenticate_jwt(self, headers: Mapping[str, str]) -> str:
+    def _authenticate_jwt(self, headers: Mapping[str, str]) -> str | None:
+        raw_token = headers.get(self._config.jwt_header)
+        if raw_token is None and not self._config.required:
+            return None
         token = self._extract_token(headers)
         if not token:
             raise HTTPException(status_code=401, detail="Missing identity token")
@@ -462,11 +580,11 @@ class IdentityVerifier:
             raise HTTPException(status_code=401, detail="Invalid identity token") from exc
 
         identity = claims.get(self._config.claim)
-        # Reject missing, empty, and whitespace-only string claims; a non-string claim
-        # (e.g. a numeric sub) is left to str() below.
-        if identity is None or (isinstance(identity, str) and not identity.strip()):
+        if identity is None:
             raise HTTPException(status_code=401, detail=f"Token missing claim '{self._config.claim}'")
-        return str(identity)
+        if not isinstance(identity, str):
+            raise HTTPException(status_code=401, detail=f"Token claim '{self._config.claim}' must be a string")
+        return _validate_identity_text(identity, missing_detail=f"Token missing claim '{self._config.claim}'")
 
 
 def build_identity_verifier(config: IdentityConfig) -> IdentityVerifier | None:

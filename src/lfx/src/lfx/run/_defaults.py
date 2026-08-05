@@ -55,6 +55,7 @@ def apply_run_defaults(
     session_id: str | None,
     user_id: str | None,
     overwrite_user_id: bool = True,
+    overwrite_session_id: bool = False,
 ) -> tuple[str, str]:
     """Apply session_id, user_id, and vertex-propagation defaults to *graph*.
 
@@ -71,6 +72,10 @@ def apply_run_defaults(
             (matches the prior ``execute_graph_with_capture`` behavior). When True,
             the resolved user_id always wins (matches the prior ``run_flow``
             behavior, which intentionally re-stamps the graph).
+        overwrite_session_id: When True, the resolved session replaces values
+            pinned on Memory/MessageHistory vertices. Serving identity uses this
+            to make the gateway-derived namespace authoritative. The default is
+            False so normal CLI runs keep flow-authored component values.
 
     Returns:
         ``(session_id, user_id)`` — the values actually applied to the graph.
@@ -108,7 +113,7 @@ def apply_run_defaults(
         vertex = graph.get_vertex(vertex_id)
         if vertex is None:
             continue
-        if not vertex.raw_params.get("session_id"):
+        if overwrite_session_id or not vertex.raw_params.get("session_id"):
             vertex.update_raw_params({"session_id": session_id}, overwrite=True)
 
     return session_id, user_id

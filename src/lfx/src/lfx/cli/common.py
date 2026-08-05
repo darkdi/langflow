@@ -393,6 +393,8 @@ async def execute_graph_with_capture(
     session_id: str | None = None,
     event_manager=None,
     user_id: str | None = None,
+    *,
+    overwrite_session_id: bool = False,
 ):
     """Execute a graph and capture output.
 
@@ -414,6 +416,9 @@ async def execute_graph_with_capture(
             non-empty user_id, but lfx's variable service is env-backed so the
             value is not used for scoping). A non-``None`` value overwrites the
             graph's value (the verified identity is authoritative).
+        overwrite_session_id: Replace flow-authored Memory/MessageHistory
+            session values. Used only by serving identity, where the scoped
+            request session must be authoritative.
 
     Returns:
         Tuple of (results, captured_logs)
@@ -426,7 +431,13 @@ async def execute_graph_with_capture(
     # overwrites any graph-pinned value; when None (off mode / CLI runs) the
     # graph's existing user_id is kept, or a UUID auto-generated if it has none —
     # the same result as calling this function before user_id was a parameter.
-    apply_run_defaults(graph, session_id=session_id, user_id=user_id, overwrite_user_id=user_id is not None)
+    apply_run_defaults(
+        graph,
+        session_id=session_id,
+        user_id=user_id,
+        overwrite_user_id=user_id is not None,
+        overwrite_session_id=overwrite_session_id,
+    )
 
     # Create input request
     inputs = InputValueRequest(input_value=input_value) if input_value else None

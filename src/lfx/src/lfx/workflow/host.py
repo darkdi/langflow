@@ -141,6 +141,20 @@ class WorkflowHostBase(ABC):
         """
         return None
 
+    def _prepare_execution(
+        self,
+        parsed: ParsedWorkflowRun,
+        flow: ResolvedFlow,  # noqa: ARG002
+        caller: Any,  # noqa: ARG002
+    ) -> tuple[ParsedWorkflowRun, str | None]:
+        """Return host-scoped execution parameters and an optional public session.
+
+        Most hosts execute the parsed request unchanged. A serving host can use
+        this seam to replace a client-controlled session with a private storage
+        namespace while preserving the public session in API responses.
+        """
+        return parsed, None
+
     async def run_sync(
         self,
         parsed: ParsedWorkflowRun,
@@ -152,8 +166,21 @@ class WorkflowHostBase(ABC):
     ) -> WorkflowExecutionResponse:
         """No-db default: run the resolved graph to completion via the lfx primitive."""
         from lfx.workflow.router import run_workflow_sync
+        from lfx.workflow.session_visibility import publicize_session_ids
 
-        return await run_workflow_sync(flow.graph, parsed, flow.flow_id, user_id=self._run_user_id(caller))
+        execution, public_session_id = self._prepare_execution(parsed, flow, caller)
+        response = await run_workflow_sync(flow.graph, execution, flow.flow_id, user_id=self._run_user_id(caller))
+        if public_session_id is not None:
+            response.session_id = public_session_id
+            if execution.session_id:
+                response = type(response).model_validate(
+                    publicize_session_ids(
+                        response.model_dump(),
+                        execution_session_id=execution.session_id,
+                        public_session_id=public_session_id,
+                    )
+                )
+        return response
 
     def stream_response(
         self,
@@ -173,13 +200,28 @@ class WorkflowHostBase(ABC):
         from lfx.workflow.adapters import StreamAdapterContext, get_stream_adapter
         from lfx.workflow.router import stream_workflow_frames
 
-        thread_id = parsed.session_id or flow.session_id_default or flow.flow_id
+        execution, public_session_id = self._prepare_execution(parsed, flow, caller)
+        thread_id = public_session_id or execution.session_id or flow.session_id_default or flow.flow_id
         adapter = get_stream_adapter(
             stream_protocol,
             StreamAdapterContext(run_id=str(uuid4()), thread_id=thread_id),
         )
+        stream_kwargs: dict[str, Any] = (
+            {
+                "execution_session_id": execution.session_id,
+                "public_session_id": public_session_id,
+            }
+            if public_session_id and execution.session_id
+            else {}
+        )
         return StreamingResponse(
-            stream_workflow_frames(flow.graph, parsed, adapter, user_id=self._run_user_id(caller)),
+            stream_workflow_frames(
+                flow.graph,
+                execution,
+                adapter,
+                user_id=self._run_user_id(caller),
+                **stream_kwargs,
+            ),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )

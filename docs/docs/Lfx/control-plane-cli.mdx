@@ -3,7 +3,7 @@ title: Control Plane CLI authentication
 slug: /control-plane-cli-authentication
 ---
 
-The `langflow cp` commands support two Editor authentication modes and two deployment paths. In every path, the
+The `langflow control-plane` commands support two Editor authentication modes and two deployment paths. In every path, the
 Editor remains the authority that translates the signed-in Langflow user and current Editor roles into a short-lived
 Control Plane (CP) token request. The isolated LF-13 signer, not the Editor process, signs that token.
 
@@ -18,13 +18,13 @@ overrides and reparse-point path components are rejected so the target cannot be
 ## Configure the Editor
 
 ```bash
-langflow cp config set editor-url https://langflow.acme.com
+langflow control-plane config set editor-url https://langflow.acme.com
 ```
 
 ## Authenticate through an identity provider
 
 ```bash
-langflow cp auth
+langflow control-plane auth
 ```
 
 The command performs the following flow:
@@ -52,7 +52,7 @@ expiry, and the provider's access-token policy before forwarding it.
 Verify the cached identity:
 
 ```bash
-langflow cp whoami
+langflow control-plane whoami
 ```
 
 The CLI sends the cached Editor bearer token through `oauth2-proxy` to `GET /api/v1/users/whoami`. This command does
@@ -63,14 +63,14 @@ not contact the CP.
 When the Editor is not behind `oauth2-proxy`, create a Langflow API key in the Editor UI and configure it once:
 
 ```bash
-langflow cp config set editor-url https://langflow.acme.com
-langflow cp config set api-key
-langflow cp whoami
+langflow control-plane config set editor-url https://langflow.acme.com
+langflow control-plane config set api-key
+langflow control-plane whoami
 ```
 
 The command prompts for the key without echoing it; API keys are rejected as positional arguments because shell
 history and process listings can expose them. The CLI stores the API key in an allowlisted operating-system credential
-store and sends it to the Editor in the `x-api-key` header. Do not run `langflow cp auth` for this mode.
+store and sends it to the Editor in the `x-api-key` header. Do not run `langflow control-plane auth` for this mode.
 Environment-level server API keys are not eligible to mint CP tokens; use a user-owned key created in the Editor UI.
 
 ## Deploy through the Editor
@@ -78,7 +78,7 @@ Environment-level server API keys are not eligible to mint CP tokens; use a user
 Editor-orchestrated deployment requires only the Editor URL:
 
 ```bash
-langflow cp deploy --project 74f0d8cf-0000-4000-8000-000000000000 --environment prod
+langflow control-plane deploy --project 74f0d8cf-0000-4000-8000-000000000000 --environment prod
 ```
 
 The CLI sends its Editor bearer token or API key to the Editor. The Editor then:
@@ -97,14 +97,14 @@ The Editor discards the CP token after the request. The CLI never receives the t
 Configure both resources:
 
 ```bash
-langflow cp config set editor-url https://langflow.acme.com
-langflow cp config set control-plane-url https://cp.serving.acme.com
+langflow control-plane config set editor-url https://langflow.acme.com
+langflow control-plane config set control-plane-url https://cp.serving.acme.com
 ```
 
 Create an artifact with the Editor credential:
 
 ```bash
-langflow cp package \
+langflow control-plane package \
   --project 74f0d8cf-0000-4000-8000-000000000000 \
   --out ./myproject.artifact
 ```
@@ -112,7 +112,7 @@ langflow cp package \
 Deploy the artifact directly:
 
 ```bash
-langflow cp deploy --artifact ./myproject.artifact --environment prod
+langflow control-plane deploy --artifact ./myproject.artifact --environment prod
 ```
 
 Before requesting a CP token, the CLI opens the artifact once, rejects symlinks and unsafe POSIX ownership/write

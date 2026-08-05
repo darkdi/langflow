@@ -84,7 +84,7 @@ except ImportError:
 
 # Control-plane commands are implemented in the required LFX dependency so
 # ``lfx`` and ``langflow`` expose the same credential and deployment behavior.
-app.add_typer(cp_app, name="cp")
+app.add_typer(cp_app, name="control-plane")
 
 
 class ProcessManager:

@@ -291,7 +291,7 @@ def load_credential(editor_url: str, kind: CredentialKind) -> str | None:
 def editor_auth_headers(config: CpConfig) -> dict[str, str]:
     """Return exactly one configured Editor authentication header."""
     if config.editor_url is None:
-        raise CpConfigError("Editor URL is not configured. Run `cp config set editor-url URL`.")
+        raise CpConfigError("Editor URL is not configured. Run `control-plane config set editor-url URL`.")
     if config.auth_mode == "api_key":
         api_key = load_credential(config.editor_url, "api-key")
         if not api_key:
@@ -300,6 +300,6 @@ def editor_auth_headers(config: CpConfig) -> dict[str, str]:
     if config.auth_mode == "bearer":
         token = load_credential(config.editor_url, "editor-access-token")
         if not token:
-            raise CpCredentialError("Editor access token is not available in the OS keyring. Run `cp auth`.")
+            raise CpCredentialError("Editor access token is not available in the OS keyring. Run `control-plane auth`.")
         return {"Authorization": f"Bearer {token}"}
-    raise CpCredentialError("Editor authentication is not configured. Run `cp auth` or set an API key.")
+    raise CpCredentialError("Editor authentication is not configured. Run `control-plane auth` or set an API key.")

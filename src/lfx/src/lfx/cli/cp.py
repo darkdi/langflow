@@ -59,7 +59,7 @@ class CpCliError(RuntimeError):
 
 
 cp_app = typer.Typer(
-    name="cp",
+    name="control-plane",
     help="Authenticate and deploy through a Langflow control plane.",
     no_args_is_help=True,
     add_completion=False,
@@ -70,7 +70,7 @@ cp_app.add_typer(config_app, name="config")
 
 def register(app: typer.Typer) -> None:
     """Register the control-plane command group on a parent Typer app."""
-    app.add_typer(cp_app, name="cp")
+    app.add_typer(cp_app, name="control-plane")
 
 
 def _handle_cli_errors(command):
@@ -87,14 +87,15 @@ def _handle_cli_errors(command):
 
 def _require_editor_url(config: CpConfig) -> str:
     if config.editor_url is None:
-        raise CpConfigError("Editor URL is not configured. Run `cp config set editor-url URL`.")
+        raise CpConfigError("Editor URL is not configured. Run `control-plane config set editor-url URL`.")
     return config.editor_url
 
 
 def _require_control_plane_url(config: CpConfig) -> str:
     if config.control_plane_url is None:
         raise CpConfigError(
-            "Control-plane URL is not configured. Run `cp config set control-plane-url URL` for artifact deploys."
+            "Control-plane URL is not configured. "
+            "Run `control-plane config set control-plane-url URL` for artifact deploys."
         )
     return config.control_plane_url
 

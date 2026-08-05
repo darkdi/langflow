@@ -681,15 +681,22 @@ def test_json_response_size_is_bounded(
     assert "allowed size" in result.output
 
 
-def test_cp_group_and_all_subcommands_have_help() -> None:
+def test_control_plane_group_and_all_subcommands_have_help() -> None:
     for command in ([], ["config"], ["config", "set"], ["auth"], ["whoami"], ["package"], ["deploy"]):
         result = runner.invoke(cp.cp_app, [*command, "--help"])
-        assert result.exit_code == 0, f"cp {' '.join(command)} --help failed: {result.output}"
+        assert result.exit_code == 0, f"control-plane {' '.join(command)} --help failed: {result.output}"
 
 
-def test_lfx_root_registers_cp_group() -> None:
+def test_lfx_root_registers_control_plane_group() -> None:
+    from lfx.__main__ import app
+
+    result = runner.invoke(app, ["control-plane", "--help"])
+    assert result.exit_code == 0, result.output
+    assert "control plane" in result.output.lower()
+
+
+def test_lfx_root_does_not_register_cp_alias() -> None:
     from lfx.__main__ import app
 
     result = runner.invoke(app, ["cp", "--help"])
-    assert result.exit_code == 0, result.output
-    assert "control plane" in result.output.lower()
+    assert result.exit_code != 0

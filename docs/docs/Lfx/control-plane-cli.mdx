@@ -1,0 +1,140 @@
+---
+title: Control Plane CLI authentication
+slug: /control-plane-cli-authentication
+---
+
+The `langflow cp` commands support two Editor authentication modes and two deployment paths. In every path, the
+Editor remains the authority that translates the signed-in Langflow user and current Editor roles into a short-lived
+Control Plane (CP) token request. The isolated LF-13 signer, not the Editor process, signs that token.
+
+The CLI stores Editor and CP URLs as non-secret but integrity-sensitive metadata. On POSIX, it rejects symlinked,
+wrong-owner, or group/world-writable configuration paths so another local user cannot redirect a newly minted CP
+token. It stores a Langflow API key or cached Editor access token in the operating system keyring. CP tokens are held
+only for the duration of one direct deployment request and are never cached.
+
+On Windows, CP metadata uses the standard user-protected AppData directory; custom `LANGFLOW_CP_CONFIG_DIR`
+overrides and reparse-point path components are rejected so the target cannot be moved into a shared location.
+
+## Configure the Editor
+
+```bash
+langflow cp config set editor-url https://langflow.acme.com
+```
+
+## Authenticate through an identity provider
+
+```bash
+langflow cp auth
+```
+
+The command performs the following flow:
+
+1. The CLI starts a temporary HTTP listener on `127.0.0.1` and opens the Editor CLI-login URL in a browser.
+2. `oauth2-proxy` redirects the browser to the configured identity provider when the user does not already have a
+   valid SSO session.
+3. After authentication, the protected Editor CLI-login endpoint returns a one-use authorization code to the
+   loopback listener. The code is bound to the loopback redirect and the CLI's PKCE challenge.
+4. The CLI exchanges the code and PKCE verifier for the proxy-validated IdP access token scoped to the Editor and
+   stores that token in the operating system keyring.
+
+The identity provider session is reused, so an already signed-in user ordinarily does not enter credentials again.
+The loopback authorization code is short-lived and cannot be reused.
+
+`oauth2-proxy` must forward the original IdP access token to the Editor using the Editor's configured external-token
+header. It must bypass authentication only for the code-redemption endpoint
+`POST /api/v1/auth/cli-login/token`; the one-use code, exact loopback redirect, state, and S256 verifier protect that
+endpoint. All identity, package, token, and deployment APIs remain protected by the proxy. The Editor validates the
+exact forwarded token again before treating it as an external identity. CLI handoff additionally requires a configured
+exact issuer and exactly one Editor audience; an `aud` array or a token for any additional audience is rejected. When
+trusted proxy decode is enabled, the proxy must verify the token signature, exact issuer, exact single Editor audience,
+expiry, and the provider's access-token policy before forwarding it.
+
+Verify the cached identity:
+
+```bash
+langflow cp whoami
+```
+
+The CLI sends the cached Editor bearer token through `oauth2-proxy` to `GET /api/v1/users/whoami`. This command does
+not contact the CP.
+
+## Authenticate without an identity provider
+
+When the Editor is not behind `oauth2-proxy`, create a Langflow API key in the Editor UI and configure it once:
+
+```bash
+langflow cp config set editor-url https://langflow.acme.com
+langflow cp config set api-key
+langflow cp whoami
+```
+
+The command prompts for the key without echoing it; API keys are rejected as positional arguments because shell
+history and process listings can expose them. The CLI stores the API key in an allowlisted operating-system credential
+store and sends it to the Editor in the `x-api-key` header. Do not run `langflow cp auth` for this mode.
+Environment-level server API keys are not eligible to mint CP tokens; use a user-owned key created in the Editor UI.
+
+## Deploy through the Editor
+
+Editor-orchestrated deployment requires only the Editor URL:
+
+```bash
+langflow cp deploy --project 74f0d8cf-0000-4000-8000-000000000000 --environment prod
+```
+
+The CLI sends its Editor bearer token or API key to the Editor. The Editor then:
+
+1. checks project-read and deployment-create authorization;
+2. builds a deterministic, secret-scrubbed archive from paged persisted project flows, retaining runtime-native code
+   strings and enforcing per-flow, aggregate-byte, depth, and structural limits; initial, per-page, and final revision
+   checks reject concurrent flow edits rather than returning a mixed-revision artifact;
+3. asks the isolated LF-13 signer for a short-lived CP-audience token bound to the current Editor user and roles; and
+4. sends the token and archive to the configured CP.
+
+The Editor discards the CP token after the request. The CLI never receives the token and never contacts the CP.
+
+## Package in the Editor and deploy directly
+
+Configure both resources:
+
+```bash
+langflow cp config set editor-url https://langflow.acme.com
+langflow cp config set control-plane-url https://cp.serving.acme.com
+```
+
+Create an artifact with the Editor credential:
+
+```bash
+langflow cp package \
+  --project 74f0d8cf-0000-4000-8000-000000000000 \
+  --out ./myproject.artifact
+```
+
+Deploy the artifact directly:
+
+```bash
+langflow cp deploy --artifact ./myproject.artifact --environment prod
+```
+
+Before requesting a CP token, the CLI opens the artifact once, rejects symlinks and unsafe POSIX ownership/write
+permissions, and copies it into a private temporary descriptor. The upload always reads that fixed snapshot, so a path
+swap after token issuance cannot change the deployed bytes.
+
+For direct deployment, the CLI first exchanges its Editor bearer token or user-owned API key at
+`POST /api/v1/control-plane/token`. The Editor authorizes the request and returns a short-lived, LF-13-signed CP token
+containing the user's immutable Editor ID and current CP role names. The CLI immediately sends that token and the
+artifact to the configured CP, then discards the token.
+
+`--project` and `--artifact` are mutually exclusive. `--project` always selects Editor orchestration; `--artifact`
+always selects direct CP upload and therefore requires `control-plane-url`.
+
+## Trust boundary
+
+The CP accepts only Editor-authorized access tokens from the isolated signer with the configured exact issuer and
+audience, a recognized signing key, `type=control_plane_access`, an unexpired lifetime, and mapped CP roles. Editor
+session tokens, identity-provider tokens, and Langflow API keys are not CP credentials. The Editor publishes the
+public verification keys at `/.well-known/jwks.json`; the private CP signing key never enters the Editor process.
+
+The direct-upload `.lfpkg` is deterministic and digest-indexed, but it is not signed or bound into the CP token. The CP
+must parse it as hostile input, apply ZIP and payload limits, authorize the CP-owned target/environment from the
+issuer-qualified principal `(iss, sub)`, and never treat manifest project IDs, flow IDs, or digests as proof of Editor
+ownership. If a CP requires Editor-attested artifact provenance, it needs a separate signed-artifact contract.

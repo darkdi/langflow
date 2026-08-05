@@ -36,6 +36,7 @@ from langflow.api.utils.core import (
     parse_value,
     raise_error_if_astra_cloud_env,
     remove_api_keys,
+    strip_secret_field_values_in_place,
     validate_is_component,
 )
 from langflow.api.utils.flow_utils import (
@@ -90,6 +91,7 @@ __all__ = [
     "raise_error_if_astra_cloud_env",
     "remove_api_keys",
     "scope_session_to_namespace",
+    "strip_secret_field_values_in_place",
     "validate_is_component",
     "validate_public_files",
     "verify_public_flow_and_get_user",

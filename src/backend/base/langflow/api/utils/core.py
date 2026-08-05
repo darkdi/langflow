@@ -105,7 +105,17 @@ def _get_provider_from_template(template: dict) -> str | None:
 
 def remove_api_keys(flow: dict):
     """Remove api keys from flow data."""
-    for node in flow.get("data", {}).get("nodes", []):
+    flow_data = flow.get("data")
+    if not isinstance(flow_data, dict):
+        return flow
+
+    nodes = flow_data.get("nodes")
+    if not isinstance(nodes, list):
+        return flow
+
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
         node_data = node.get("data")
         if not isinstance(node_data, dict):
             continue
@@ -116,7 +126,10 @@ def remove_api_keys(flow: dict):
         if not isinstance(template, dict):
             continue
         for value in template.values():
-            if isinstance(value, dict) and "name" in value and has_api_terms(value["name"]) and value.get("password"):
+            if not isinstance(value, dict):
+                continue
+            name = value.get("name")
+            if isinstance(name, str) and has_api_terms(name) and value.get("password"):
                 value["value"] = None
 
     return flow
@@ -142,9 +155,7 @@ def strip_secret_field_values(flow_data: dict | None) -> dict | None:
     if not flow_data:
         return flow_data
 
-    scrubbed = copy.deepcopy(flow_data)
-    _strip_secrets_from_nodes(scrubbed.get("nodes", []))
-    return scrubbed
+    return strip_secret_field_values_in_place(copy.deepcopy(flow_data))
 
 
 def _normalized_secret_name(value: object) -> str:
@@ -177,27 +188,50 @@ def _contains_url_credentials(value: str) -> bool:
     )
 
 
-def _strip_structured_secret_values(value: object) -> object:
-    """Recursively null secret-named values in dict/list component inputs."""
+def _structured_container_frame(value: object):
+    """Prepare one mutable container for bounded, in-place secret traversal."""
     if isinstance(value, dict):
-        scrubbed = copy.deepcopy(value)
-        # Key/value inputs use ``key``; other integrations commonly serialize the same pair
-        # with ``name`` or ``header``. Treat all three as secret-name discriminators.
+        # Key/value inputs use ``key``; other integrations commonly serialize
+        # the same pair with ``name`` or ``header``.
         discriminator = next(
-            (scrubbed.get(key) for key in ("key", "name", "header") if _is_secret_name(scrubbed.get(key))),
+            (value.get(key) for key in ("key", "name", "header") if _is_secret_name(value.get(key))),
             None,
         )
-        if discriminator is not None and "value" in scrubbed:
-            scrubbed["value"] = None
-        for key, nested_value in scrubbed.items():
-            if key == "value" and discriminator is not None:
-                continue
-            scrubbed[key] = None if _is_secret_name(key) else _strip_structured_secret_values(nested_value)
-        return scrubbed
+        if discriminator is not None and "value" in value:
+            value["value"] = None
+        return value, iter(value), True
     if isinstance(value, list):
-        return [_strip_structured_secret_values(item) for item in value]
+        return value, iter(range(len(value))), False
+    return None
+
+
+def _strip_structured_secret_values_in_place(value: object) -> object:
+    """Iteratively null secret-named values without copying wide subtrees."""
     if isinstance(value, str) and _contains_url_credentials(value):
         return None
+    root_frame = _structured_container_frame(value)
+    if root_frame is None:
+        return value
+
+    frames = [root_frame]
+    while frames:
+        container, keys, classify_keys = frames[-1]
+        try:
+            key = next(keys)
+        except StopIteration:
+            frames.pop()
+            continue
+
+        if classify_keys and _is_secret_name(key):
+            container[key] = None
+            continue
+        nested_value = container[key]
+        if isinstance(nested_value, str) and _contains_url_credentials(nested_value):
+            container[key] = None
+            continue
+        nested_frame = _structured_container_frame(nested_value)
+        if nested_frame is not None:
+            frames.append(nested_frame)
     return value
 
 
@@ -216,11 +250,11 @@ def _strip_template_field_value(field: dict) -> None:
         field["value"] = {"name": name} if name else None
         return
 
-    field["value"] = _strip_structured_secret_values(field.get("value"))
+    field["value"] = _strip_structured_secret_values_in_place(field.get("value"))
 
 
 def _strip_secrets_from_nodes(nodes: list) -> None:
-    """Recursively strip secret field values from a list of nodes.
+    """Iteratively strip secret field values from regular and group nodes.
 
     This helper processes both regular nodes and group nodes (which contain nested
     flows). Group nodes have their nested flows recursively processed to ensure
@@ -229,25 +263,44 @@ def _strip_secrets_from_nodes(nodes: list) -> None:
     Args:
         nodes: A list of node dictionaries to process in-place.
     """
-    for node in nodes:
-        if isinstance(node, dict):
-            node_data = node.get("data")
-            if isinstance(node_data, dict):
-                node_inner = node_data.get("node")
-                if isinstance(node_inner, dict):
-                    template = node_inner.get("template")
-                    if isinstance(template, dict):
-                        for value in template.values():
-                            if isinstance(value, dict):
-                                _strip_template_field_value(value)
+    node_frames = [iter(nodes)]
+    while node_frames:
+        try:
+            node = next(node_frames[-1])
+        except StopIteration:
+            node_frames.pop()
+            continue
+        if not isinstance(node, dict):
+            continue
+        node_data = node.get("data")
+        if not isinstance(node_data, dict):
+            continue
+        node_inner = node_data.get("node")
+        if not isinstance(node_inner, dict):
+            continue
+        template = node_inner.get("template")
+        if isinstance(template, dict):
+            for value in template.values():
+                if isinstance(value, dict):
+                    _strip_template_field_value(value)
 
-                    flow = node_inner.get("flow")
-                    if isinstance(flow, dict):
-                        flow_data = flow.get("data")
-                        if isinstance(flow_data, dict):
-                            nested_nodes = flow_data.get("nodes")
-                            if isinstance(nested_nodes, list):
-                                _strip_secrets_from_nodes(nested_nodes)
+        flow = node_inner.get("flow")
+        if isinstance(flow, dict):
+            flow_data = flow.get("data")
+            if isinstance(flow_data, dict):
+                nested_nodes = flow_data.get("nodes")
+                if isinstance(nested_nodes, list):
+                    node_frames.append(iter(nested_nodes))
+
+
+def strip_secret_field_values_in_place(flow_data: dict | None) -> dict | None:
+    """Scrub a detached flow-data mapping in place with bounded traversal memory."""
+    if not flow_data:
+        return flow_data
+    nodes = flow_data.get("nodes")
+    if isinstance(nodes, list):
+        _strip_secrets_from_nodes(nodes)
+    return flow_data
 
 
 # ---------------------------------------------------------------------------

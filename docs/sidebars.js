@@ -367,6 +367,11 @@ module.exports = {
         },
         {
           type: "doc",
+          id: "Lfx/control-plane-cli",
+          label: "Control Plane CLI authentication"
+        },
+        {
+          type: "doc",
           id: "Lfx/lfx-compatibility",
           label: "LFX and Langflow version compatibility"
         },

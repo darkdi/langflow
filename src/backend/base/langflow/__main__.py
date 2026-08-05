@@ -40,6 +40,7 @@ from dotenv import load_dotenv
 from fastapi import HTTPException
 from httpx import HTTPError
 from jwt import InvalidTokenError
+from lfx.cli.cp import cp_app
 from lfx.log.logger import configure, logger
 from lfx.services.settings.constants import DEFAULT_SUPERUSER
 from multiprocess import cpu_count
@@ -80,6 +81,10 @@ try:
 except ImportError:
     # LFX not available, skip adding the sub-app
     pass
+
+# Control-plane commands are implemented in the required LFX dependency so
+# ``lfx`` and ``langflow`` expose the same credential and deployment behavior.
+app.add_typer(cp_app, name="cp")
 
 
 class ProcessManager:
